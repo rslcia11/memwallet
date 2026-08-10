@@ -460,6 +460,59 @@ func TestMemories(t *testing.T) {
 	})
 }
 
+// TestListMemoriesPaginacion cubre la paginación de GET /v1/memories
+// (endpoint 7, RF-12): limit/offset válidos se aplican (total matchea,
+// página respeta limit) y 400 bad_request si un filtro de paginación es no
+// numérico o negativo — cierre de la SUGGESTION 4 del verify (design §3:
+// "400 si un filtro numérico es inválido"; project_id/session_id ya
+// validaban, limit/offset no).
+func TestListMemoriesPaginacion(t *testing.T) {
+	srv, _ := setupDaemon(t)
+
+	// 2 memorias para paginar (mismo patrón que TestMemories: POST directo).
+	for i := 0; i < 2; i++ {
+		status, raw := rawJSON(t, srv.Addr(), http.MethodPost, "/v1/memories",
+			daemon.SaveMemoryRequest{
+				ProjectName: "personal", RootPath: `C:\projects\personal`,
+				Content: "nota paginada",
+			})
+		if status != http.StatusCreated {
+			t.Fatalf("POST /v1/memories status = %d, want 201\nbody: %s", status, raw)
+		}
+	}
+
+	t.Run("200 con limit/offset válidos", func(t *testing.T) {
+		status, raw := rawJSON(t, srv.Addr(), http.MethodGet, "/v1/memories?limit=1&offset=0", nil)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200\nbody: %s", status, raw)
+		}
+		var list daemon.ListMemoriesResponse
+		strictDecode(t, raw, &list)
+		if list.Total != 2 || len(list.Memories) != 1 {
+			t.Errorf("total/len = %d/%d, want 2/1 (limit=1)", list.Total, len(list.Memories))
+		}
+	})
+
+	t.Run("400 filtros de paginación inválidos", func(t *testing.T) {
+		for _, tt := range []struct {
+			name string
+			path string
+		}{
+			{"limit no numérico", "/v1/memories?limit=abc"},
+			{"limit negativo", "/v1/memories?limit=-1"},
+			{"offset no numérico", "/v1/memories?offset=xyz"},
+			{"offset negativo", "/v1/memories?offset=-5"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				env := httpErr(t, srv.Addr(), http.MethodGet, tt.path, nil)
+				if env.Error.Code != "bad_request" {
+					t.Errorf("code = %q, want bad_request", env.Error.Code)
+				}
+			})
+		}
+	})
+}
+
 // --- GET /v1/stats (endpoint 8, RF-11/ES-4) -------------------------------
 
 // TestStats cubre el agregado RF-11: totals + cache_hit_rate + by_session

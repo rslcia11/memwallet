@@ -31,11 +31,11 @@ type RedactorFunc func(string) (redact.Redaction, error)
 // Redact implementa Redactor delegando en la función.
 func (f RedactorFunc) Redact(input string) (redact.Redaction, error) { return f(input) }
 
-// MemoryRepo son las operaciones de memorias que consume el Service
-// (interfaces chicas en el lado del consumidor, AGENTS.md). Las implementa
+// Repo son las operaciones de memorias que consume el Service (interfaces
+// chicas en el lado del consumidor, AGENTS.md). Las implementa
 // *store.MemoryRepo. ListMemories devuelve MemoryList (página + total, nota
 // apply B1 — el endpoint /v1/memories exige total).
-type MemoryRepo interface {
+type Repo interface {
 	SaveMemory(ctx context.Context, p store.SaveMemoryParams) (store.Memory, error)
 	LatestContext(ctx context.Context, projectID int64) (store.Memory, error)
 	ListMemories(ctx context.Context, q store.MemoryQuery) (store.MemoryList, error)
@@ -52,13 +52,13 @@ type SessionRepo interface {
 // antes de persistir (RF-13, RNF-10).
 type Service struct {
 	redactor Redactor
-	memory   MemoryRepo
+	memory   Repo
 	sessions SessionRepo
 }
 
 // New construye el Service con DI explícita (RNF-2): redactor inyectable y
 // repos de store. Sin singletons ni estado global.
-func New(redactor Redactor, memory MemoryRepo, sessions SessionRepo) *Service {
+func New(redactor Redactor, memory Repo, sessions SessionRepo) *Service {
 	return &Service{redactor: redactor, memory: memory, sessions: sessions}
 }
 

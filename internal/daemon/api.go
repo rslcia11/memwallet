@@ -493,8 +493,28 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		sessionID = &id
 	}
 
-	limit, _ := strconv.Atoi(q.Get("limit"))   // ≤0 → default 20 del store
-	offset, _ := strconv.Atoi(q.Get("offset")) // <0 → 0 del store
+	// limit/offset: filtros numéricos válidos solo si son enteros >= 0
+	// (ausente o 0 → default del store, 20/0). No numérico o negativo →
+	// 400 (design §3 "400 si un filtro numérico es inválido"; SUGGESTION 4
+	// del verify: antes el error de Atoi se tragaba silenciosamente).
+	limit := 0
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "limit inválido: %q", raw)
+			return
+		}
+		limit = n
+	}
+	offset := 0
+	if raw := q.Get("offset"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "offset inválido: %q", raw)
+			return
+		}
+		offset = n
+	}
 
 	list, err := s.deps.Memory.ListMemories(r.Context(), store.MemoryQuery{
 		ProjectID: projectID,

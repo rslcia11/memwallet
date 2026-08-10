@@ -134,15 +134,3 @@ func approx(a, b float64) bool {
 	}
 	return d < 1e-9
 }
-
-// --- helpers del store para queries de verificación ------------------------
-
-// queryInt lee un COUNT(*) de la DB real (verificación RNF-10 en DB).
-func queryInt(t *testing.T, st *store.Store, sql string, args ...any) int {
-	t.Helper()
-	var n int
-	if err := st.DB().QueryRow(sql, args...).Scan(&n); err != nil {
-		t.Fatalf("query %q: %v", sql, err)
-	}
-	return n
-}
