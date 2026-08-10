@@ -1,0 +1,64 @@
+package daemon
+
+import (
+	"context"
+
+	"memwallet/internal/store"
+)
+
+// Interfaces consumidor del store (seams Open/Closed, RNF-2, ADR-0008):
+// chicas, definidas en el lado del consumidor (AGENTS.md), implementadas
+// por los repos concretos de internal/store. El daemon NUNCA toca SQL
+// (ADR-0011).
+//
+// Desvíos documentados del design §4:
+//   - ListMemories no está acá: los handlers de memorias/context/close
+//     consumen *memory.Service (nota apply B3 — punto único de redacción,
+//     RF-13). El Service ya expone ListMemories/SaveMemory/LatestContext/
+//     CloseSession.
+//   - AddRequest usa store.AddRequestParams (nota apply B1 #2: store no
+//     importa wallet — el daemon mapea wallet.Cost → params).
+//   - Se agregó SessionByID y ProjectRepo (adición Batch 4, necesidad
+//     real): el endpoint de requests necesita el modelo de la sesión y
+//     los endpoints de context/memories resuelven el proyecto sin crear
+//     sesión.
+
+// SessionRepo son las operaciones de sesiones que consume el daemon
+// (RF-4, RF-5). Las implementa *store.SessionRepo.
+type SessionRepo interface {
+	CreateSession(ctx context.Context, p store.CreateSessionParams) (store.Session, error)
+	CloseSession(ctx context.Context, id int64, note string) (store.ContextNote, error)
+	SessionByID(ctx context.Context, id int64) (store.Session, error)
+}
+
+// RequestRepo son las operaciones de requests que consume el daemon
+// (RF-1). Las implementa *store.RequestRepo. CostUSD nil = modelo sin
+// tarifa (R4: fail-soft, cost_usd NULL — nunca rompe la sesión).
+type RequestRepo interface {
+	AddRequest(ctx context.Context, p store.AddRequestParams) (store.Request, error)
+}
+
+// ProjectRepo resuelve proyectos por root_path/name y hace el upsert
+// (RF-4). Las implementa *store.ProjectRepo (adición Batch 4). ProjectByID
+// alimenta el "404 proyecto" de GET /v1/memories?project_id= (design §3).
+type ProjectRepo interface {
+	ProjectByID(ctx context.Context, id int64) (store.Project, error)
+	ProjectByRootPath(ctx context.Context, rootPath string) (store.Project, error)
+	ProjectByName(ctx context.Context, name string) (store.Project, error)
+	UpsertProject(ctx context.Context, name, rootPath string) (store.Project, error)
+}
+
+// StatsRepo son las operaciones de stats que consume el daemon (RF-11).
+// Las implementa *store.StatsRepo.
+type StatsRepo interface {
+	Stats(ctx context.Context, q store.StatsQuery) (store.Stats, error)
+}
+
+// Store es la vista mínima del store que usa el daemon (design §4):
+// migraciones al arrancar, verificación de vida (health) y cierre.
+// Las implementa *store.Store.
+type Store interface {
+	Migrate() error
+	Ping() error
+	Close() error
+}

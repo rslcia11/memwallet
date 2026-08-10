@@ -1,0 +1,153 @@
+package paths
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+// TestDataDirFor verifica la resolución de ~/.memwallet por plataforma
+// (RNF-12, ADR-0012): %USERPROFILE% en Windows, $HOME en Unix/WSL,
+// con override MEMWALLET_HOME. Table-driven, portátil entre SOs.
+func TestDataDirFor(t *testing.T) {
+	tests := []struct {
+		name   string
+		goos   string
+		env    map[string]string
+		want   string
+		hasErr bool
+	}{
+		{
+			name: "windows usa USERPROFILE",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\founder`},
+			want: filepath.Join(`C:\Users\founder`, dataDirName),
+		},
+		{
+			name: "unix usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", dataDirName),
+		},
+		{
+			name: "wsl usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", dataDirName),
+		},
+		{
+			name: "windows respeta override MEMWALLET_HOME",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\ignored`, "MEMWALLET_HOME": `D:\data`},
+			want: filepath.Join(`D:\data`, dataDirName),
+		},
+		{
+			name: "unix respeta override MEMWALLET_HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/ignored", "MEMWALLET_HOME": "/opt/mw"},
+			want: filepath.Join("/opt/mw", dataDirName),
+		},
+		{
+			name: "windows sin USERPROFILE cae al fallback sin error",
+			goos: "windows",
+			env:  map[string]string{},
+			// El fallback es os.UserHomeDir(): no podemos forzar su valor,
+			// solo verificamos que no haya error y devuelva algo no vacío.
+			want:   "",
+			hasErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := func(k string) string { return tt.env[k] }
+			got, err := dataDirFor(tt.goos, getenv)
+			if (err != nil) != tt.hasErr {
+				t.Fatalf("dataDirFor() error = %v, wantErr %v", err, tt.hasErr)
+			}
+			if tt.want == "" {
+				if got == "" {
+					t.Fatal("dataDirFor() devolvió vacío, queríamos fallback no vacío")
+				}
+				return
+			}
+			if got != tt.want {
+				t.Errorf("dataDirFor(%s) = %q, want %q", tt.goos, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestPathDerivations verifica que DBPath/ShimLogPath/PricingPath
+// derivan de DataDir() (ADR-0012).
+func TestPathDerivations(t *testing.T) {
+	orig := os.Getenv("MEMWALLET_HOME")
+	t.Setenv("MEMWALLET_HOME", t.TempDir())
+	defer func() { _ = orig }()
+
+	base, err := DataDir()
+	if err != nil {
+		t.Fatalf("DataDir() error = %v", err)
+	}
+
+	tests := []struct {
+		name string
+		fn   func() (string, error)
+		want string
+	}{
+		{"DBPath", DBPath, filepath.Join(base, "memwallet.db")},
+		{"ShimLogPath", ShimLogPath, filepath.Join(base, "shim.log")},
+		{"PricingPath", PricingPath, filepath.Join(base, "pricing.yaml")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.fn()
+			if err != nil {
+				t.Fatalf("%s() error = %v", tt.name, err)
+			}
+			if got != tt.want {
+				t.Errorf("%s() = %q, want %q", tt.name, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestEnsureDataDir verifica la creación de ~/.memwallet (RNF-12).
+func TestEnsureDataDir(t *testing.T) {
+	t.Setenv("MEMWALLET_HOME", filepath.Join(t.TempDir(), "home"))
+
+	dir, err := DataDir()
+	if err != nil {
+		t.Fatalf("DataDir() error = %v", err)
+	}
+
+	if err := EnsureDataDir(); err != nil {
+		t.Fatalf("EnsureDataDir() error = %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", dir, err)
+	}
+	if !info.IsDir() {
+		t.Errorf("EnsureDataDir() no creó un directorio: %q", dir)
+	}
+
+	// Idempotente: llamar de nuevo no debe fallar.
+	if err := EnsureDataDir(); err != nil {
+		t.Errorf("EnsureDataDir() segunda llamada error = %v", err)
+	}
+}
+
+// TestDataDirReal sanity check: DataDir() real no falla en la plataforma
+// actual (Windows en dev, WSL/Linux en CI).
+func TestDataDirReal(t *testing.T) {
+	dir, err := DataDir()
+	if err != nil {
+		t.Fatalf("DataDir() error = %v", err)
+	}
+	if dir == "" {
+		t.Fatal("DataDir() vacío")
+	}
+	t.Logf("DataDir() en %s = %s", runtime.GOOS, dir)
+}

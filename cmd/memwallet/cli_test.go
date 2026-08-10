@@ -1,0 +1,522 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"memwallet/internal/daemon"
+	"memwallet/internal/memory"
+	"memwallet/internal/opencode"
+	"memwallet/internal/redact"
+	"memwallet/internal/store"
+	"memwallet/internal/wallet"
+)
+
+// testTimeout es el plazo de los shutdowns en tests (daemon graceful).
+const testTimeout = 2 * time.Second
+
+// setupDaemonServerCLI levanta un daemon REAL sobre DB temp (mismo wiring
+// que internal/daemon/helpers_test.go — la composición root es la misma que
+// runDaemon: store + memory.Service con redactor real + pricing default) y
+// devuelve el Server + un client apuntando a su puerto efímero. Devolver el
+// Server permite registrar los hooks con registerClaudeHooks (W-1) ANTES de
+// ejercitar las rutas.
+func setupDaemonServerCLI(t *testing.T) (*daemon.Server, *daemon.Client) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "cli-test.db"))
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pricing, err := wallet.LoadDefaultPricing()
+	if err != nil {
+		t.Fatalf("LoadDefaultPricing() error = %v", err)
+	}
+	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
+		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	srv := daemon.New(daemon.Deps{
+		Store:    st,
+		Sessions: store.NewSessionRepo(st.DB()),
+		Requests: store.NewRequestRepo(st.DB()),
+		Projects: store.NewProjectRepo(st.DB()),
+		Stats:    store.NewStatsRepo(st.DB()),
+		Pricer:   wallet.NewPricer(pricing),
+		Memory:   memSvc,
+	})
+	if err := srv.Start("127.0.0.1:0"); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	return srv, daemon.NewClient("http://" + srv.Addr())
+}
+
+// setupDaemonCLI es la versión que solo devuelve el client (los tests que no
+// necesitan el Server no cambian).
+func setupDaemonCLI(t *testing.T) *daemon.Client {
+	t.Helper()
+	_, c := setupDaemonServerCLI(t)
+	return c
+}
+
+// runCLI ejecuta run() con stdout/stderr en buffers y el client del daemon
+// de test. Devuelve exit code + salidas.
+func runCLI(t *testing.T, c *daemon.Client, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	newClient := func() *daemon.Client { return c }
+	code := run(args, &stdout, &stderr, newClient)
+	return code, stdout.String(), stderr.String()
+}
+
+// mustCreateSessionCLI crea una sesión vía Client (helper local).
+func mustCreateSessionCLI(t *testing.T, c *daemon.Client, req daemon.CreateSessionRequest) daemon.SessionResponse {
+	t.Helper()
+	sess, err := c.CreateSession(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CreateSession(%+v) error = %v", req, err)
+	}
+	return sess
+}
+
+// mustCloseSessionCLI cierra una sesión con nota vía Client.
+func mustCloseSessionCLI(t *testing.T, c *daemon.Client, sessionID int64, note string) {
+	t.Helper()
+	if _, err := c.CloseSession(context.Background(), sessionID, note); err != nil {
+		t.Fatalf("CloseSession(%d) error = %v", sessionID, err)
+	}
+}
+
+// --- renderContextEnvelope (espejo del shim, Q3/ADR-0007) ------------------
+
+// TestRenderContextEnvelope verifica que el renderer Go produce el MISMO
+// formato que renderEnvelope del shim.mjs: un bloque markdown por item de
+// dynamic (header + content), join con \n\n, items con content vacío
+// salteados, timestamp RFC3339 cuando existe.
+func TestRenderContextEnvelope(t *testing.T) {
+	t.Run("un item: header + content", func(t *testing.T) {
+		env := daemon.ContextEnvelope{
+			Dynamic: []daemon.EnvelopeItem{{
+				ID:      42,
+				Content: "nota redactada",
+				// CreatedAt zero → sin timestamp en el header (mismo
+				// comportamiento que el shim con when == "").
+			}},
+		}
+		want := "## Memwallet — contexto de la sesión anterior (memoria #42)\n\nnota redactada"
+		if got := renderContextEnvelope(env); got != want {
+			t.Errorf("render =\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	t.Run("varios items separados por blank line", func(t *testing.T) {
+		env := daemon.ContextEnvelope{
+			Dynamic: []daemon.EnvelopeItem{
+				{ID: 1, Content: "uno"},
+				{ID: 2, Content: "dos"},
+			},
+		}
+		want := "## Memwallet — contexto de la sesión anterior (memoria #1)\n\nuno\n\n" +
+			"## Memwallet — contexto de la sesión anterior (memoria #2)\n\ndos"
+		if got := renderContextEnvelope(env); got != want {
+			t.Errorf("render =\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	t.Run("items con content vacío se saltean", func(t *testing.T) {
+		env := daemon.ContextEnvelope{
+			Dynamic: []daemon.EnvelopeItem{
+				{ID: 1, Content: ""},
+				{ID: 2, Content: "x"},
+			},
+		}
+		want := "## Memwallet — contexto de la sesión anterior (memoria #2)\n\nx"
+		if got := renderContextEnvelope(env); got != want {
+			t.Errorf("render =\n%s\nwant\n%s", got, want)
+		}
+	})
+
+	t.Run("envelope vacío → cadena vacía", func(t *testing.T) {
+		if got := renderContextEnvelope(daemon.ContextEnvelope{}); got != "" {
+			t.Errorf("render = %q, want cadena vacía", got)
+		}
+	})
+}
+
+// --- run() despacho --------------------------------------------------------
+
+func TestRunHelp(t *testing.T) {
+	for _, arg := range []string{"help", "-h", "--help"} {
+		code, stdout, _ := runCLI(t, nil, arg)
+		if code != exitOK {
+			t.Errorf("run(%s) code = %d, want 0", arg, code)
+		}
+		if !strings.Contains(stdout, "memwallet") {
+			t.Errorf("run(%s) stdout no contiene la ayuda: %q", arg, stdout)
+		}
+	}
+}
+
+func TestRunSinArgs(t *testing.T) {
+	code, _, stderr := runCLI(t, nil)
+	if code != exitUsage {
+		t.Errorf("code = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(stderr, "Uso:") {
+		t.Errorf("stderr no contiene la ayuda: %q", stderr)
+	}
+}
+
+func TestRunSubcomandoDesconocido(t *testing.T) {
+	code, _, stderr := runCLI(t, nil, "frobnicate")
+	if code != exitUsage {
+		t.Errorf("code = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(stderr, "subcomando desconocido") {
+		t.Errorf("stderr = %q, want mensaje de desconocido", stderr)
+	}
+}
+
+// --- health ----------------------------------------------------------------
+
+func TestCmdHealth(t *testing.T) {
+	c := setupDaemonCLI(t)
+	code, stdout, stderr := runCLI(t, c, "health")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{"status: ok", "version: 0.1.0", "db: ok"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout no contiene %q:\n%s", want, stdout)
+		}
+	}
+}
+
+func TestCmdHealthDaemonCaido(t *testing.T) {
+	// Client apuntando a un puerto cerrado → error claro, exit 1.
+	c := daemon.NewClient("http://127.0.0.1:1")
+	code, _, stderr := runCLI(t, c, "health")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "daemon inalcanzable") {
+		t.Errorf("stderr = %q, want sugerencia de daemon caído", stderr)
+	}
+}
+
+// --- stats (RF-11, ES-4) ---------------------------------------------------
+
+func TestCmdStats(t *testing.T) {
+	c := setupDaemonCLI(t)
+	sess := mustCreateSessionCLI(t, c, daemon.CreateSessionRequest{
+		ProjectName: "cli-stats", RootPath: `C:\cli\stats`,
+		Agent: "opencode", Model: "kimi-k3",
+	})
+	if _, err := c.AddRequest(context.Background(), sess.SessionID,
+		daemon.AddRequestRequest{InputTokens: 120000, OutputTokens: 800, CachedTokens: 90000}); err != nil {
+		t.Fatalf("AddRequest() error = %v", err)
+	}
+	if _, err := c.AddRequest(context.Background(), sess.SessionID,
+		daemon.AddRequestRequest{InputTokens: 1000, OutputTokens: 200}); err != nil {
+		t.Fatalf("AddRequest() error = %v", err)
+	}
+
+	code, stdout, stderr := runCLI(t, c, "stats")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{
+		"requests:      2",        // RF-11 totals
+		"input_tokens:  121000",   // 120000 + 1000
+		"output_tokens: 1000",     // 800 + 200
+		"cached_tokens: 90000",    //
+		"cost_usd:      0.135000", // 0.129 + 0.006 (ES-10)
+		"cache_hit_rate: 50.0%",   // 1 de 2 con cache
+		"por sesión:",             //
+		"por proyecto:",           //
+		"cli-stats:",              // by_project
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout no contiene %q:\n%s", want, stdout)
+		}
+	}
+}
+
+// --- remember (RF-12, ES-5) ------------------------------------------------
+
+func TestCmdRemember(t *testing.T) {
+	c := setupDaemonCLI(t)
+	code, stdout, stderr := runCLI(t, c, "remember", "nota del CLI con API sk-ant-abcdefghijklmnopqrstuvwxyz123456")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "memoria #") || !strings.Contains(stdout, "guardada") {
+		t.Errorf("stdout = %q, want confirmación de guardado", stdout)
+	}
+	// El secreto JAMÁS aparece en la salida (redacción en el punto único,
+	// ES-6): el content_redacted lleva el placeholder.
+	if strings.Contains(stdout, "sk-ant-abcdefghijklmnopqrstuvwxyz123456") {
+		t.Errorf("stdout filtra el secreto: %q", stdout)
+	}
+	if !strings.Contains(stdout, "{{ANTHROPIC_KEY}}") {
+		t.Errorf("stdout = %q, want placeholder {{ANTHROPIC_KEY}}", stdout)
+	}
+
+	// La memoria quedó persistida y listable (ES-5) con root_path=cwd.
+	code, stdout, _ = runCLI(t, c, "memory", "list")
+	if code != exitOK {
+		t.Fatalf("memory list code = %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "1 memoria(s)") {
+		t.Errorf("memory list = %q, want 1 memoria", stdout)
+	}
+}
+
+func TestCmdRememberSinNota(t *testing.T) {
+	c := setupDaemonCLI(t)
+	code, _, stderr := runCLI(t, c, "remember")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "falta la nota") {
+		t.Errorf("stderr = %q, want error de uso", stderr)
+	}
+}
+
+// --- context preview (Q3) --------------------------------------------------
+
+func TestCmdContextPreview(t *testing.T) {
+	c := setupDaemonCLI(t)
+	const apiKey = "sk-ant-abcdefghijklmnopqrstuvwxyz123456"
+	sess := mustCreateSessionCLI(t, c, daemon.CreateSessionRequest{
+		ProjectName: "preview", RootPath: `C:\preview\proj`,
+		Agent: "opencode", Model: "kimi-k3",
+	})
+	mustCloseSessionCLI(t, c, sess.SessionID, "resumen del trabajo con API "+apiKey)
+
+	code, stdout, stderr := runCLI(t, c, "context", "preview", "--project", "1")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	// El preview es el MISMO texto que inyecta el shim (Q3): header del
+	// envelope + content redactado (nunca el secreto).
+	for _, want := range []string{
+		"## Memwallet — contexto de la sesión anterior (memoria #",
+		"{{ANTHROPIC_KEY}}",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout no contiene %q:\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, apiKey) {
+		t.Errorf("preview filtra el secreto: %q", stdout)
+	}
+}
+
+func TestCmdContextPreviewSinNota(t *testing.T) {
+	c := setupDaemonCLI(t)
+	mustCreateSessionCLI(t, c, daemon.CreateSessionRequest{
+		ProjectName: "limpio", RootPath: `C:\limpio\proj`,
+		Agent: "opencode", Model: "kimi-k3",
+	})
+	code, stdout, _ := runCLI(t, c, "context", "preview", "--project", "1")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (no_context es un caso normal)", code)
+	}
+	if !strings.Contains(stdout, "sin nota de contexto previa") {
+		t.Errorf("stdout = %q, want aviso de no_context", stdout)
+	}
+}
+
+func TestCmdContextPreviewProyectoInexistente(t *testing.T) {
+	c := setupDaemonCLI(t)
+	code, _, stderr := runCLI(t, c, "context", "preview", "--project", "999999")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "not_found") {
+		t.Errorf("stderr = %q, want not_found", stderr)
+	}
+}
+
+func TestCmdContextPreviewSinProject(t *testing.T) {
+	c := setupDaemonCLI(t)
+	code, _, stderr := runCLI(t, c, "context", "preview")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "--project") {
+		t.Errorf("stderr = %q, want requerimiento de --project", stderr)
+	}
+}
+
+// --- memory list -----------------------------------------------------------
+
+func TestCmdMemoryListFiltros(t *testing.T) {
+	c := setupDaemonCLI(t)
+	sess := mustCreateSessionCLI(t, c, daemon.CreateSessionRequest{
+		ProjectName: "filtros", RootPath: `C:\filtros\proj`,
+		Agent: "opencode", Model: "kimi-k3",
+	})
+	mustCloseSessionCLI(t, c, sess.SessionID, "nota de la sesión")
+
+	code, stdout, stderr := runCLI(t, c, "memory", "list", "--type", "fact", "--limit", "5")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "1 memoria(s)") {
+		t.Errorf("stdout = %q, want 1 memoria fact", stdout)
+	}
+	// El filtro type=fact no matchea lessons → 0.
+	code, stdout, _ = runCLI(t, c, "memory", "list", "--type", "lesson")
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "0 memoria(s)") {
+		t.Errorf("stdout = %q, want 0 memorias lesson", stdout)
+	}
+}
+
+// --- connect opencode (T-21, RF-9) -----------------------------------------
+
+func TestCmdConnectOpenCode(t *testing.T) {
+	// Override del directorio de plugins (tests): subdirectorio INEXISTENTE
+	// para cubrir la creación (CreatedDir=true → "shim instalado").
+	dir := filepath.Join(t.TempDir(), "config", "opencode", "plugins")
+	t.Setenv(opencode.EnvPluginsDir, dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"connect", "opencode"}, &stdout, &stderr, nil)
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "shim instalado") {
+		t.Errorf("stdout = %q, want confirmación de instalación", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "MEMWALLET_DISABLED") {
+		t.Errorf("stdout = %q, want kill switch documentado (RF-9)", stdout.String())
+	}
+	// El archivo quedó instalado con el shim embebido.
+	installed := filepath.Join(dir, "memwallet-shim.js")
+	raw, err := os.ReadFile(installed)
+	if err != nil {
+		t.Fatalf("leer plugin instalado: %v", err)
+	}
+	if !strings.Contains(string(raw), "memwallet shim") {
+		t.Errorf("plugin instalado no contiene el shim (deriva de embed)")
+	}
+}
+
+func TestCmdConnectSubcomandoInvalido(t *testing.T) {
+	code, _, stderr := runCLI(t, nil, "connect")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "connect opencode") {
+		t.Errorf("stderr = %q, want uso de connect opencode", stderr)
+	}
+}
+
+// --- hooks Claude Code (W-1: flag --hooks-claude / env, design §8 + ADR-0010)
+
+// Payloads oficiales de CC (design §8): el test los usa como body de las
+// rutas /v1/hooks/claude/*.
+const (
+	hookBodyStart = `{"session_id":"s1","source":"startup","action":"startup","cwd":"/repo","hook_event_name":"SessionStart","stop_hook_active":false}`
+	hookBodyStop  = `{"session_id":"s1","source":"exit","action":"exit","cwd":"/repo","hook_event_name":"SessionStop","stop_hook_active":false}`
+	hookBodyPre   = `{"session_id":"s1","transcript_path":"/repo/.claude/transcripts/s1.jsonl","action":"compact","cwd":"/repo","hook_event_name":"PreCompact","stop_hook_active":true}`
+)
+
+// TestHooksClaudeRegistro es el test de integración de la corrección W-1:
+// las rutas /v1/hooks/claude/* se registran SOLO cuando el flag/env está
+// activo (design §8, ADR-0010). Off → las rutas NO existen (404, cero
+// superficie de hooks en v0.1). On → el contrato del esqueleto: 204 para
+// payloads oficiales, 204 con campos extra (forward-compat, RNF-4), y el
+// único no-204 = JSON inválido → 400 bad_request.
+func TestHooksClaudeRegistro(t *testing.T) {
+	cases := []struct {
+		name    string
+		enabled bool
+		route   string
+		body    string
+		want    int
+	}{
+		// Flag/env off (default): rutas inexistentes → 404.
+		{"off: session-start 404", false, "/v1/hooks/claude/session-start", hookBodyStart, http.StatusNotFound},
+		{"off: session-stop 404", false, "/v1/hooks/claude/session-stop", hookBodyStop, http.StatusNotFound},
+		{"off: pre-compact 404", false, "/v1/hooks/claude/pre-compact", hookBodyPre, http.StatusNotFound},
+
+		// Flag/env on: payloads oficiales → SIEMPRE 204 (R4, esqueleto).
+		{"on: session-start 204", true, "/v1/hooks/claude/session-start", hookBodyStart, http.StatusNoContent},
+		{"on: session-stop 204", true, "/v1/hooks/claude/session-stop", hookBodyStop, http.StatusNoContent},
+		{"on: pre-compact 204", true, "/v1/hooks/claude/pre-compact", hookBodyPre, http.StatusNoContent},
+
+		// Flag/env on: tolerancia a campos extra (CC puede agregar campos sin
+		// romper el daemon — misma política que el server del contrato).
+		{"on: tolerancia a campos extra 204", true, "/v1/hooks/claude/session-start",
+			`{"session_id":"s2","source":"startup","action":"startup","cwd":"/r","hook_event_name":"SessionStart","stop_hook_active":false,"future_field":123}`, http.StatusNoContent},
+
+		// Flag/env on: único no-204 → 400 bad_request (JSON inválido).
+		{"on: json inválido 400", true, "/v1/hooks/claude/session-start", "esto no es json", http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := setupDaemonServerCLI(t)
+			registerClaudeHooks(srv, tc.enabled, nil)
+			resp, err := http.Post("http://"+srv.Addr()+tc.route, "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("POST %s: %v", tc.route, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Errorf("POST %s (enabled=%v) status = %d, want %d", tc.route, tc.enabled, resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+// TestHooksClaudeEnabledEnv verifica la resolución flag/env (ADR-0010): off
+// por defecto; se activa con el flag --hooks-claude O con la env
+// MEMWALLET_HOOKS_CLAUDE=1 (cualquier valor ≠ "1" es off).
+func TestHooksClaudeEnabledEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		flag bool
+		env  string
+		want bool
+	}{
+		{"default off (sin flag, sin env)", false, "", false},
+		{"flag on", true, "", true},
+		{"env 1 on", false, "1", true},
+		{"env 0 off", false, "0", false},
+		{"env true off (solo 1 activa)", false, "true", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MEMWALLET_HOOKS_CLAUDE", tc.env)
+			if got := hooksClaudeEnabled(tc.flag); got != tc.want {
+				t.Errorf("hooksClaudeEnabled(flag=%v, env=%q) = %v, want %v", tc.flag, tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunDaemonFlagInvalido verifica que runDaemon parsea sus flags temprano
+// (como los demás subcomandos): flag desconocido → exitUsage, sin tocar
+// filesystem ni bindear (el parseo ocurre antes que EnsureDataDir).
+func TestRunDaemonFlagInvalido(t *testing.T) {
+	if code := runDaemon([]string{"--bogus"}, io.Discard); code != exitUsage {
+		t.Errorf("runDaemon(--bogus) code = %d, want %d", code, exitUsage)
+	}
+}

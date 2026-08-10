@@ -1,0 +1,243 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// client.go — el Client oficial del contrato /v1 (T-16, RNF-4). Es el
+// CONSUMIDOR del contrato: el shim (B5) y el CLI lo usan para hablar con
+// el daemon. Los DTOs viven en api.go (una sola fuente de verdad); este
+// archivo solo los transporta. La decodificación de responses es ESTRICTA
+// (DisallowUnknownFields): si el daemon agrega un campo al wire, este
+// Client y contract_test fallan A PROPÓSITO (RNF-4 — los cambios de
+// contrato son deliberados y se versionan). El server, en cambio, es
+// tolerante con campos desconocidos en los requests (forward-compat).
+
+// DefaultURL resuelve la base URL del daemon (ADR-0001): env MEMWALLET_URL
+// con default http://127.0.0.1:4141 (bind SOLO loopback, RNF-7). El slash
+// final se normaliza.
+func DefaultURL() string {
+	base := os.Getenv("MEMWALLET_URL")
+	if base == "" {
+		base = "http://" + DefaultAddr
+	}
+	return strings.TrimSuffix(base, "/")
+}
+
+// APIError materializa el envelope de error del contrato
+// {"error":{"code","message"}} como error Go (RNF-4). Un 4xx/5xx del daemon
+// se devuelve como *APIError — recuperable con errors.As para manejo
+// explícito de códigos.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("daemon: %s (HTTP %d): %s", e.Code, e.Status, e.Message)
+}
+
+// Client es el consumidor tipado del contrato /v1 (RNF-4). Seguro para uso
+// concurrente (http.Client es thread-safe).
+type Client struct {
+	http *http.Client
+	base string // base URL sin slash final
+}
+
+// NewClient construye el Client sobre una base URL (p.ej. DefaultURL()).
+func NewClient(baseURL string) *Client {
+	return &Client{
+		// Timeout defensivo (R4: la sesión del agente NUNCA se bloquea).
+		// El plazo primario es el contexto del caller (el shim usa el
+		// timeout de la tool del agente); este backstop cubre callers que
+		// pasan context.Background().
+		http: &http.Client{Timeout: 10 * time.Second},
+		base: strings.TrimSuffix(baseURL, "/"),
+	}
+}
+
+// do ejecuta un request del contrato y decodifica la response 2xx en out
+// con DisallowUnknownFields (consumidor estricto, RNF-4). Un 4xx/5xx
+// materializa el envelope de error como *APIError. body nil → sin body.
+func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("daemon: marshal request: %w", err)
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	if err != nil {
+		return fmt.Errorf("daemon: request %s %s: %w", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		// R4/ES-8: daemon caído o timeout — el error del transporte se
+		// propaga; la sesión del agente continúa (nunca panic ni bloqueo).
+		return fmt.Errorf("daemon: %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var env errorBody
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil || env.Error.Code == "" {
+			// Body de error no-JSON (p.ej. 405 del mux): fallback robusto.
+			return &APIError{Status: resp.StatusCode, Code: "unknown", Message: http.StatusText(resp.StatusCode)}
+		}
+		return &APIError{Status: resp.StatusCode, Code: env.Error.Code, Message: env.Error.Message}
+	}
+	if out == nil {
+		return nil
+	}
+	dec := json.NewDecoder(resp.Body)
+	dec.DisallowUnknownFields() // consumidor estricto (RNF-4)
+	if err := dec.Decode(out); err != nil {
+		return fmt.Errorf("daemon: decodificar response %s: %w", path, err)
+	}
+	return nil
+}
+
+// --- los 8 endpoints del contrato (design §3) ------------------------------
+
+// Health implementa GET /v1/health (endpoint 1).
+func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
+	var out HealthResponse
+	err := c.do(ctx, http.MethodGet, "/v1/health", nil, &out)
+	return out, err
+}
+
+// CreateSession implementa POST /v1/sessions (endpoint 2, RF-4).
+func (c *Client) CreateSession(ctx context.Context, req CreateSessionRequest) (SessionResponse, error) {
+	var out SessionResponse
+	err := c.do(ctx, http.MethodPost, "/v1/sessions", req, &out)
+	return out, err
+}
+
+// ProjectByID implementa GET /v1/projects/{id} (adición Batch 5, T-22):
+// proyección del proyecto para `context preview --project <id>` del CLI
+// (ADR-0011). 404 → *APIError con code not_found.
+func (c *Client) ProjectByID(ctx context.Context, id int64) (ProjectResponse, error) {
+	var out ProjectResponse
+	path := "/v1/projects/" + strconv.FormatInt(id, 10)
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// AddRequest implementa POST /v1/sessions/{id}/requests (endpoint 3, RF-1).
+func (c *Client) AddRequest(ctx context.Context, sessionID int64, req AddRequestRequest) (RequestResponse, error) {
+	var out RequestResponse
+	path := "/v1/sessions/" + strconv.FormatInt(sessionID, 10) + "/requests"
+	err := c.do(ctx, http.MethodPost, path, req, &out)
+	return out, err
+}
+
+// CloseSession implementa POST /v1/sessions/{id}/close (endpoint 4, RF-5).
+// note "" → cierre sin nota de contexto.
+func (c *Client) CloseSession(ctx context.Context, sessionID int64, note string) (CloseResponse, error) {
+	var out CloseResponse
+	path := "/v1/sessions/" + strconv.FormatInt(sessionID, 10) + "/close"
+	err := c.do(ctx, http.MethodPost, path, CloseSessionRequest{ContextNote: note}, &out)
+	return out, err
+}
+
+// LatestContext implementa GET /v1/context?root_path= (endpoint 5, RF-6):
+// la reinyección como envelope Q1.
+func (c *Client) LatestContext(ctx context.Context, rootPath string) (ContextEnvelope, error) {
+	var out ContextEnvelope
+	path := "/v1/context?root_path=" + url.QueryEscape(rootPath)
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// SaveMemory implementa POST /v1/memories (endpoint 6, RF-12).
+func (c *Client) SaveMemory(ctx context.Context, req SaveMemoryRequest) (SaveMemoryResponse, error) {
+	var out SaveMemoryResponse
+	err := c.do(ctx, http.MethodPost, "/v1/memories", req, &out)
+	return out, err
+}
+
+// ListMemoriesQuery son los filtros de GET /v1/memories (endpoint 7, RF-12).
+// Todos opcionales (nil/cero = sin filtro).
+type ListMemoriesQuery struct {
+	ProjectID *int64
+	SessionID *int64
+	Type      string
+	Scope     string
+	Limit     int
+	Offset    int
+}
+
+// ListMemories implementa GET /v1/memories (endpoint 7, RF-12).
+func (c *Client) ListMemories(ctx context.Context, q ListMemoriesQuery) (ListMemoriesResponse, error) {
+	params := url.Values{}
+	if q.ProjectID != nil {
+		params.Set("project_id", strconv.FormatInt(*q.ProjectID, 10))
+	}
+	if q.SessionID != nil {
+		params.Set("session_id", strconv.FormatInt(*q.SessionID, 10))
+	}
+	if q.Type != "" {
+		params.Set("type", q.Type)
+	}
+	if q.Scope != "" {
+		params.Set("scope", q.Scope)
+	}
+	if q.Limit > 0 {
+		params.Set("limit", strconv.Itoa(q.Limit))
+	}
+	if q.Offset > 0 {
+		params.Set("offset", strconv.Itoa(q.Offset))
+	}
+	var out ListMemoriesResponse
+	path := "/v1/memories"
+	if len(params) > 0 {
+		path += "?" + params.Encode()
+	}
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// StatsQuery son los filtros de GET /v1/stats (endpoint 8, RF-11). Todos
+// opcionales.
+type StatsQuery struct {
+	ProjectID *int64
+	From      *time.Time
+	To        *time.Time
+}
+
+// Stats implementa GET /v1/stats (endpoint 8, RF-11).
+func (c *Client) Stats(ctx context.Context, q StatsQuery) (StatsResponse, error) {
+	params := url.Values{}
+	if q.ProjectID != nil {
+		params.Set("project_id", strconv.FormatInt(*q.ProjectID, 10))
+	}
+	if q.From != nil {
+		params.Set("from", q.From.Format(time.RFC3339))
+	}
+	if q.To != nil {
+		params.Set("to", q.To.Format(time.RFC3339))
+	}
+	var out StatsResponse
+	path := "/v1/stats"
+	if len(params) > 0 {
+		path += "?" + params.Encode()
+	}
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}

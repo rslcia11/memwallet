@@ -1,0 +1,91 @@
+// Package paths resuelve las rutas de datos locales de memwallet
+// (~/.memwallet) con Windows y WSL como ciudadanos de primera clase
+// (RNF-12). ADR-0012: Windows usa %USERPROFILE%, Unix/WSL usa $HOME;
+// MEMWALLET_HOME permite override explícito (tests, instalaciones custom).
+package paths
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+// dataDirName es el nombre del directorio de datos bajo el home del usuario.
+const dataDirName = ".memwallet"
+
+// envHomeOverride es la variable de entorno que anula la resolución del home.
+const envHomeOverride = "MEMWALLET_HOME"
+
+// DataDir devuelve la ruta absoluta del directorio de datos (~/.memwallet),
+// resolviendo el home según la plataforma (ADR-0012):
+//   - Windows: %USERPROFILE%
+//   - Unix/WSL: $HOME
+//   - MEMWALLET_HOME tiene prioridad sobre ambas (tests, custom).
+func DataDir() (string, error) {
+	return dataDirFor(runtime.GOOS, os.Getenv)
+}
+
+// dataDirFor es la versión inyectable de DataDir: recibe el SO y una
+// función de lookup de entorno para poder testear Windows y Unix en
+// cualquier plataforma (RNF-12).
+func dataDirFor(goos string, getenv func(string) string) (string, error) {
+	if h := getenv(envHomeOverride); h != "" {
+		return filepath.Join(h, dataDirName), nil
+	}
+
+	var home string
+	switch goos {
+	case "windows":
+		home = getenv("USERPROFILE")
+	default:
+		home = getenv("HOME")
+	}
+	if home == "" {
+		// Fallback a la API estándar (cubre casos borde de entorno).
+		uh, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("paths: no se pudo resolver el home del usuario: %w", err)
+		}
+		home = uh
+	}
+	return filepath.Join(home, dataDirName), nil
+}
+
+// EnsureDataDir crea ~/.memwallet si no existe (idempotente).
+func EnsureDataDir() error {
+	dir, err := DataDir()
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o755)
+}
+
+// DBPath devuelve la ruta de la base SQLite global (~/.memwallet/memwallet.db).
+func DBPath() (string, error) {
+	dir, err := DataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "memwallet.db"), nil
+}
+
+// ShimLogPath devuelve la ruta del log del shim (~/.memwallet/shim.log).
+func ShimLogPath() (string, error) {
+	dir, err := DataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "shim.log"), nil
+}
+
+// PricingPath devuelve la ruta del pricing config del usuario
+// (~/.memwallet/pricing.yaml). Si no existe, el daemon usa el default
+// embebido en el binario (RF-3).
+func PricingPath() (string, error) {
+	dir, err := DataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "pricing.yaml"), nil
+}

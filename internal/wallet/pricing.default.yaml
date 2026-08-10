@@ -1,0 +1,121 @@
+# pricing.default.yaml — tarifas OFICIALES embebidas en el binario (RF-3).
+#
+# Fuentes verificadas 2026-08-05 (addendum Q2): platform.moonshot.ai ·
+# platform.claude.com · developers.openai.com · api-docs.deepseek.com ·
+# docs.z.ai. Todas las tarifas son USD por 1M de tokens y NINGUNA es
+# estimación (estimate: false).
+#
+# El daemon usa ~/.memwallet/pricing.yaml si existe; si no, este default.
+# Agregar/editar un modelo = editar el YAML, cero rebuild (ADR-0005).
+#
+# Reglas del schema (ADR-0005):
+#   - cache_write_per_mtok: null = gratuito/automático; 0 ES ILEGAL.
+#   - cache_write_1h_per_mtok: opcional (variante write-1h Anthropic).
+#   - date_effective/date_expires: ventana de vigencia (intro pricing).
+#     Fechas SIN comillas (YYYY-MM-DD). date_expires es exclusiva.
+#   - cache_read_per_mtok ausente → fallback a input_per_mtok.
+#   - IDs únicos por ventana: un mismo id puede repetirse si las ventanas
+#     no se solapan (intro → tarifa regular).
+version: 1
+currency: USD
+per_million_tokens: true
+
+models:
+  # --- Moonshot (Kimi) -----------------------------------------------------
+  - id: kimi-k3
+    provider: moonshot
+    input_per_mtok: 3.00
+    output_per_mtok: 15.00
+    cache_read_per_mtok: 0.30          # 90% off
+    cache_write_per_mtok: null         # sin fee de cache write
+    estimate: false
+    source_url: https://platform.moonshot.ai/docs/pricing/chat-k3
+
+  - id: kimi-k2.7-code
+    provider: moonshot
+    input_per_mtok: 0.95
+    output_per_mtok: 4.00
+    cache_read_per_mtok: 0.19          # cache-hit 3rd party
+    estimate: false
+    source_url: https://moonshotai.github.io/kimi-code
+
+  - id: kimi-k2.5
+    provider: moonshot
+    input_per_mtok: 0.60
+    output_per_mtok: 3.00
+    cache_read_per_mtok: 0.15
+    estimate: false
+    source_url: https://platform.moonshot.ai/docs/pricing/chat-k3
+
+  # --- Anthropic (Claude) --------------------------------------------------
+  - id: claude-opus-5
+    provider: anthropic
+    input_per_mtok: 5.00
+    output_per_mtok: 25.00
+    cache_read_per_mtok: 0.50
+    cache_write_per_mtok: 6.25         # write-5m
+    cache_write_1h_per_mtok: 10.00     # write-1h
+    estimate: false
+    source_url: https://platform.claude.com/docs/en/about-claude/pricing
+
+  # claude-sonnet-5: INTRO pricing $2/$10 hasta 2026-08-31 (date_expires).
+  # cache_read NO publicado para la intro → fallback a input_per_mtok
+  # (documentado en ADR-0005). Al expirar la intro, el modelo se cobra
+  # NULL (fail-soft R4) hasta editar ~/.memwallet/pricing.yaml con la
+  # tarifa post-intro, por ejemplo:
+  #   date_effective: 2026-09-01
+  #   input_per_mtok: 3.00
+  #   output_per_mtok: 15.00
+  - id: claude-sonnet-5
+    provider: anthropic
+    input_per_mtok: 2.00
+    output_per_mtok: 10.00
+    date_expires: 2026-08-31
+    estimate: false
+    source_url: https://platform.claude.com/docs/en/about-claude/pricing
+
+  - id: claude-haiku-4.5
+    provider: anthropic
+    input_per_mtok: 1.00
+    output_per_mtok: 5.00
+    cache_read_per_mtok: 0.10
+    cache_write_per_mtok: 1.25         # write-5m
+    cache_write_1h_per_mtok: 2.00      # write-1h
+    estimate: false
+    source_url: https://platform.claude.com/docs/en/about-claude/pricing
+
+  # --- OpenAI --------------------------------------------------------------
+  - id: gpt-5.6-sol
+    provider: openai
+    input_per_mtok: 5.00
+    output_per_mtok: 30.00
+    cache_read_per_mtok: 0.50
+    cache_write_per_mtok: 6.25
+    estimate: false
+    source_url: https://developers.openai.com/api/docs/pricing
+
+  # --- DeepSeek ------------------------------------------------------------
+  - id: deepseek-v4-flash
+    provider: deepseek
+    input_per_mtok: 0.14
+    output_per_mtok: 0.28
+    cache_read_per_mtok: 0.0028        # ~98% off
+    estimate: false
+    source_url: https://api-docs.deepseek.com/quick_start/pricing
+
+  - id: deepseek-v4-pro
+    provider: deepseek
+    input_per_mtok: 0.435
+    output_per_mtok: 0.87
+    cache_read_per_mtok: 0.003625
+    estimate: false
+    source_url: https://api-docs.deepseek.com/quick_start/pricing
+
+  # --- Z.ai (GLM) ----------------------------------------------------------
+  - id: glm-5.2
+    provider: zai
+    input_per_mtok: 1.40
+    output_per_mtok: 4.40
+    cache_read_per_mtok: 0.26          # hit ≈ 1/5, no 1/10
+    estimate: false
+    source_url: https://docs.z.ai/guides/overview/pricing
