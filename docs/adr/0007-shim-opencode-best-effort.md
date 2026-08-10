@@ -66,3 +66,45 @@ cache write para Anthropic). El shim NO suma cache a input:
   candidato a Fase 2 con el proxy).
 - Un cambio de eventos del SDK puede romper el shim sin error visible: la
   verificación e2e es parte del dogfooding (Fase 2).
+
+## Addendum 2026-08-10 — opencode ≥ AI SDK v6: input = remanente no cacheado
+
+**CORRIGE la sección "Descubrimiento de apply" de este ADR** (la semántica
+de tokens asumida ahí resultó FALSA en la versión instalada).
+
+### Contexto
+
+Dogfooding del 10/08: `cached_tokens > input_tokens` en 72 de 77 requests de
+la sesión real (ej: input=8517, cached=99072). Causa raíz: opencode ≥ AI SDK
+v6 (instalada: 1.2.27) ya NO normaliza `message.tokens.input` a total
+inclusive — lo reporta como **remanente no cacheado** (`inputTokens −
+cacheRead − cacheWrite`). El shim reenviaba ese remanente como
+`input_tokens`, violando el contrato del daemon (api.go: "input = total de
+entrada (uncached + cached)"). El pricer, con cached>input, clampéa
+`cached := input` y cobra todo el input a tarifa cache → 2-20x por debajo
+con un modelo tarifado.
+
+### Decisión (3 capas, defensa en profundidad)
+
+1. **Shim (raíz):** `reportTokens` reconstruye el total inclusive antes de
+   POSTear: `input_tokens = Δ tokens.input + Δ tokens.cache.read`
+   (remanente + cache read; cache write NO se contabiliza en v0.1).
+2. **Daemon (defensa en el punto de entrada):** en `handleAddRequest`, si
+   `cached_tokens > input_tokens` → `input_tokens += cached_tokens` antes de
+   pricear/persistir. `cached>input` solo ocurre cuando input no es
+   inclusive (casos: normal input>cached sin cambio; cached=0 sin cambio;
+   edge cached==input sin cambio — no remanente detectable).
+3. **Backfill 10/08:** `UPDATE requests SET input_tokens = input_tokens +
+   cached_tokens WHERE cached_tokens > input_tokens;` (solo los invertidos;
+   los no invertidos ya están correctos o no son detectables — no se tocan).
+
+### Riesgo vigente
+
+Si una versión futura de opencode vuelve a reportar `input` inclusive, la
+suma del shim duplicaría cache read. Mitigación: el chequeo de la defensa
+del daemon (`cached>input`) es el MISMO detector en ambos casos, y esta
+sección debe reverificarse en cada upgrade de opencode. Además, el fix del
+shim solo toma efecto al reiniciar opencode; hasta entonces los requests del
+shim viejo siguen llegando invertidos (el backfill es idempotente y puede
+re-ejecutarse). La defensa del daemon se activa cuando el daemon se
+reconstruya y reinicie.

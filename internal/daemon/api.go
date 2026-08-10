@@ -321,6 +321,15 @@ func (s *Server) handleAddRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Defensa en profundidad (addendum 2026-08-10, ADR-0007): el shim viejo
+	// reportaba input como remanente NO cacheado (opencode ≥ AI SDK v6:
+	// inputTokens − cacheRead − cacheWrite). cached>input solo ocurre cuando
+	// input NO es total inclusive → se reconstruye el total antes de
+	// pricear y persistir. cached==0 o input>=cached no son detectables.
+	if req.CachedTokens > req.InputTokens {
+		req.InputTokens += req.CachedTokens
+	}
+
 	usage := wallet.Usage{
 		Input:  int(req.InputTokens),
 		Output: int(req.OutputTokens),

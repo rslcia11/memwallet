@@ -230,6 +230,81 @@ func TestAddRequest(t *testing.T) {
 	})
 }
 
+// TestAddRequestDefensaInputRemanente cubre la defensa en profundidad del
+// addendum 2026-08-10 (ADR-0007): el shim viejo reportaba input como
+// remanente NO cacheado (opencode ≥ AI SDK v6: inputTokens − cacheRead −
+// cacheWrite). El daemon reconstruye el total inclusive cuando
+// cached>input ANTES de pricear y persistir — si no, el pricer clampéa
+// cached>input y cobra 2-20x por debajo. Verifica el costo sobre el input
+// CORREGIDO y el input persistido vía totals de stats (tabla-driven).
+func TestAddRequestDefensaInputRemanente(t *testing.T) {
+	_, c := setupDaemon(t)
+	sess := mustCreateSession(t, c, daemon.CreateSessionRequest{
+		ProjectName: "personal", RootPath: `C:\projects\personal`,
+		Agent: "opencode", Model: "kimi-k3",
+	})
+
+	// Con kimi-k3 del pricing default: full $3/1M, cache_read $0.30/1M,
+	// output $15/1M. wantPersist es el input_tokens que debe quedar
+	// persistido (acumulado en totals); wantCost el costo del request.
+	tests := []struct {
+		name        string
+		req         daemon.AddRequestRequest
+		wantCost    float64
+		wantPersist int64
+	}{
+		{
+			name:        "normal input>cached sin cambio",
+			req:         daemon.AddRequestRequest{InputTokens: 120000, OutputTokens: 800, CachedTokens: 90000},
+			wantCost:    0.129,
+			wantPersist: 120000,
+		},
+		{
+			name:        "cached>input → input pasa a input+cached (remanente)",
+			req:         daemon.AddRequestRequest{InputTokens: 8517, CachedTokens: 99072},
+			wantCost:    0.055273, // (8517*3 + 99072*0.30)/1e6 — input corregido 107589
+			wantPersist: 107589,   // 8517 + 99072
+		},
+		{
+			name:        "cached=0 sin cambio",
+			req:         daemon.AddRequestRequest{InputTokens: 1000, CachedTokens: 0},
+			wantCost:    0.003,
+			wantPersist: 1000,
+		},
+		{
+			name:        "edge cached==input sin cambio (no remanente detectable)",
+			req:         daemon.AddRequestRequest{InputTokens: 500, CachedTokens: 500},
+			wantCost:    0.00015,
+			wantPersist: 500,
+		},
+	}
+
+	var cumulative int64
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rr, err := c.AddRequest(context.Background(), sess.SessionID, tt.req)
+			if err != nil {
+				t.Fatalf("AddRequest() error = %v", err)
+			}
+			// El costo se calcula sobre el input CORREGIDO (la defensa
+			// corre antes del Pricer).
+			if rr.CostUSD == nil || !approx(*rr.CostUSD, tt.wantCost) {
+				t.Errorf("cost_usd = %v, want %v (sobre input corregido)", rr.CostUSD, tt.wantCost)
+			}
+			cumulative += tt.wantPersist
+			st, err := c.Stats(context.Background(), daemon.StatsQuery{})
+			if err != nil {
+				t.Fatalf("Stats() error = %v", err)
+			}
+			// El input persistido en la DB es el corregido.
+			if st.Totals.InputTokens != cumulative {
+				t.Errorf("totals.input_tokens = %d, want %d (persistió el input corregido)",
+					st.Totals.InputTokens, cumulative)
+			}
+		})
+	}
+}
+
 // --- POST /v1/sessions/{id}/close (endpoint 4) ----------------------------
 
 // TestCloseSession cubre design §3 endpoint 4: cierre con nota (RF-5) que

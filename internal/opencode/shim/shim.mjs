@@ -29,20 +29,26 @@
 // se rompe si el daemon está caído). SIN cola en v0.1 (retry-off: si
 // falla, se descarta y se loguea — decisión del design §7).
 //
-// NOTA DE TOKENS (descubrimiento apply B5, documentado en ADR-0007):
-// opencode NORMALIZA el usage por provider (llm/src/protocols/anthropic-
-// messages.ts: "We sum them to derive the inclusive inputTokens"). Por
-// eso message.tokens.input YA ES el total inclusive (uncached + cache
-// read + cache write para Anthropic). El shim NO suma cache a input:
-//   input_tokens  = Δ tokens.input            (total, ya normalizado)
+// NOTA DE TOKENS (addendum 2026-08-10, ADR-0007):
+// opencode >= AI SDK v6 NO normaliza input a total inclusive: reporta
+// message.tokens.input como el REMANENTE no cacheado (inputTokens −
+// cacheRead − cacheWrite; verificado en la versión instalada 1.2.27). El
+// contrato del daemon exige input = total de entrada (uncached + cached),
+// así que el shim RECONSTRUYE el total inclusive sumando cache.read:
+//   input_tokens  = Δ tokens.input + Δ tokens.cache.read
+//                  (remanente no cacheado + cache read; cache write NO se
+//                   contabiliza en v0.1, design §5)
 //   cached_tokens = Δ tokens.cache.read       (subconjunto, facturado a
 //                                              cache_read_rate por el wallet)
 //   output_tokens = Δ (tokens.output + tokens.reasoning)
 //                  (Anthropic factura reasoning como output; opencode
 //                   no lo desglosa: reasoningTokens queda undefined y
 //                   outputTokens lleva el total combinado)
-//   tokens.cache.write NO se contabiliza en v0.1 (design §5: cache_write
-//   "no contabilizado en v0.1" — el Usage del wallet no lo recibe).
+// Riesgo documentado en ADR-0007 (addendum): si una versión futura de
+// opencode vuelve a reportar input inclusive, esta suma duplicaría cache
+// read. La defensa del daemon (cached>input → input+=cached) hace el
+// mismo chequeo en el punto de entrada — reverificar esta NOTA en cada
+// upgrade de opencode.
 
 import { appendFileSync } from "node:fs"
 import { basename, join } from "node:path"
@@ -280,8 +286,11 @@ async function reportTokens(client, entry, info) {
   const key = `${info.sessionID}/${info.id}`
   const d = deltaTokens(key, tokens)
   if (d.input + d.output + d.reasoning <= 0) return
+  // input = remanente + cache read: opencode >= AI SDK v6 reporta
+  // tokens.input como el remanente NO cacheado; el contrato del daemon
+  // exige el total inclusive (uncached + cached) — addendum 2026-08-10.
   const body = {
-    input_tokens: d.input, // total inclusive (YA normalizado por opencode)
+    input_tokens: d.input + d.cacheRead,
     output_tokens: d.output + d.reasoning, // reasoning se factura como output
     cached_tokens: d.cacheRead, // cache write NO se contabiliza en v0.1
   }
