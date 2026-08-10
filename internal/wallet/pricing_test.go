@@ -277,10 +277,10 @@ func TestLoadDefaultPricing(t *testing.T) {
 		t.Error("PerMTok() = false, want true")
 	}
 
-	// 10 modelos oficiales del addendum Q2, cada uno con source_url y
-	// estimate: false (T-7).
-	if len(p.Models) != 10 {
-		t.Fatalf("Models = %d, want 10 (addendum Q2)", len(p.Models))
+	// 12 modelos oficiales del addendum Q2 + REQ-14.7, cada uno con
+	// source_url y estimate: false (T-7).
+	if len(p.Models) != 12 {
+		t.Fatalf("Models = %d, want 12 (addendum Q2 + opus-4-8/sonnet-4-6)", len(p.Models))
 	}
 
 	byID := map[string]Model{}
@@ -307,8 +307,8 @@ func TestLoadDefaultPricing(t *testing.T) {
 	}
 
 	wantIDs := []string{"kimi-k3", "kimi-k2.7-code", "kimi-k2.5", "claude-opus-5",
-		"claude-sonnet-5", "claude-haiku-4.5", "gpt-5.6-sol", "deepseek-v4-flash",
-		"deepseek-v4-pro", "glm-5.2"}
+		"claude-sonnet-5", "claude-haiku-4.5", "claude-opus-4-8", "claude-sonnet-4-6",
+		"gpt-5.6-sol", "deepseek-v4-flash", "deepseek-v4-pro", "glm-5.2"}
 	for _, id := range wantIDs {
 		if _, ok := byID[id]; !ok {
 			t.Errorf("modelo %q ausente del default (T-7)", id)
@@ -326,6 +326,8 @@ func TestLoadDefaultPricing(t *testing.T) {
 		{"claude-opus-5", 5.00, 25.00},
 		{"claude-sonnet-5", 2.00, 10.00},
 		{"claude-haiku-4.5", 1.00, 5.00},
+		{"claude-opus-4-8", 5.00, 25.00},
+		{"claude-sonnet-4-6", 3.00, 15.00},
 		{"gpt-5.6-sol", 5.00, 30.00},
 		{"deepseek-v4-flash", 0.14, 0.28},
 		{"deepseek-v4-pro", 0.435, 0.87},
@@ -358,6 +360,38 @@ func TestLoadDefaultPricing(t *testing.T) {
 	opus := byID["claude-opus-5"]
 	if opus.CacheWrite1hPerMtok == nil || *opus.CacheWrite1hPerMtok != 10.00 {
 		t.Errorf("claude-opus-5 CacheWrite1hPerMtok = %v, want 10.00", opus.CacheWrite1hPerMtok)
+	}
+
+	// claude-opus-4-8: $5/$0.50/$6.25-write5m/$10-write1h, sin date_expires
+	// (no es intro, REQ-14.7).
+	opus48 := byID["claude-opus-4-8"]
+	if opus48.DateExpires != nil {
+		t.Errorf("claude-opus-4-8 DateExpires = %v, want nil (no es intro)", opus48.DateExpires)
+	}
+	if opus48.CacheReadPerMtok == nil || *opus48.CacheReadPerMtok != 0.50 {
+		t.Errorf("claude-opus-4-8 CacheReadPerMtok = %v, want 0.50", opus48.CacheReadPerMtok)
+	}
+	if opus48.CacheWritePerMtok == nil || *opus48.CacheWritePerMtok != 6.25 {
+		t.Errorf("claude-opus-4-8 CacheWritePerMtok = %v, want 6.25", opus48.CacheWritePerMtok)
+	}
+	if opus48.CacheWrite1hPerMtok == nil || *opus48.CacheWrite1hPerMtok != 10.00 {
+		t.Errorf("claude-opus-4-8 CacheWrite1hPerMtok = %v, want 10.00", opus48.CacheWrite1hPerMtok)
+	}
+
+	// claude-sonnet-4-6: $3/$0.30/$3.75-write5m/$6-write1h, sin date_expires
+	// (no es intro, REQ-14.7).
+	sonnet46 := byID["claude-sonnet-4-6"]
+	if sonnet46.DateExpires != nil {
+		t.Errorf("claude-sonnet-4-6 DateExpires = %v, want nil (no es intro)", sonnet46.DateExpires)
+	}
+	if sonnet46.CacheReadPerMtok == nil || *sonnet46.CacheReadPerMtok != 0.30 {
+		t.Errorf("claude-sonnet-4-6 CacheReadPerMtok = %v, want 0.30", sonnet46.CacheReadPerMtok)
+	}
+	if sonnet46.CacheWritePerMtok == nil || *sonnet46.CacheWritePerMtok != 3.75 {
+		t.Errorf("claude-sonnet-4-6 CacheWritePerMtok = %v, want 3.75", sonnet46.CacheWritePerMtok)
+	}
+	if sonnet46.CacheWrite1hPerMtok == nil || *sonnet46.CacheWrite1hPerMtok != 6.00 {
+		t.Errorf("claude-sonnet-4-6 CacheWrite1hPerMtok = %v, want 6.00", sonnet46.CacheWrite1hPerMtok)
 	}
 
 	// claude-haiku-4.5: $1/$0.10/$1.25/$2.00/$5.00.

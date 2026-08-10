@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
 	"memwallet/internal/hooks"
 	"memwallet/internal/memory"
@@ -56,6 +57,7 @@ Uso:
   memwallet memory list [--project <id>] [--session <id>] [--type <t>] [--scope <s>] [--limit <n>]
                                                lista memorias (RF-12)
   memwallet connect opencode                   instala el shim en los plugins de opencode (RF-9)
+  memwallet hooks install|uninstall            instala/revierte el hook SessionEnd de Claude Code (RF-14)
   memwallet help                               esta ayuda
 
 Env:
@@ -101,6 +103,8 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		err = cmdMemory(ctx, args[1:], newClient(), stdout)
 	case "connect":
 		err = cmdConnect(args[1:], stdout)
+	case "hooks":
+		err = cmdHooks(args[1:], stdout)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -172,7 +176,13 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Memory:   memSvc,
 	})
 	registerClaudeHooks(srv, hooksClaudeEnabled(*hooksClaude),
-		log.New(stderr, "memwallet: ", log.LstdFlags))
+		log.New(stderr, "memwallet: ", log.LstdFlags),
+		claude.NewSyncer(claude.SyncDeps{
+			Sessions: store.NewSessionRepo(st.DB()),
+			Requests: store.NewRequestRepo(st.DB()),
+			Pricer:   wallet.NewPricer(pricing),
+			Logger:   log.New(stderr, "memwallet: ", log.LstdFlags),
+		}))
 	if err := srv.Start(daemon.DefaultAddr); err != nil {
 		fmt.Fprintf(stderr, "memwallet: daemon: %v\n", err)
 		return exitError
@@ -202,14 +212,22 @@ func hooksClaudeEnabled(flagOn bool) bool {
 // del daemon SOLO si enabled (design §8, ADR-0010, RF-14). Con el registro
 // off las rutas NO existen (el ServeMux responde 404): cero superficie de
 // hooks en v0.1. El registro usa el seam estructural Server.Register
-// (ADR-0008): agregar hooks NUNCA toca los handlers del contrato.
-func registerClaudeHooks(srv *daemon.Server, enabled bool, logger *log.Logger) {
+// (ADR-0008): agregar hooks NUNCA toca los handlers del contrato. El syncer
+// (composición root) es el que parsea transcripts y sincroniza a repos.
+func registerClaudeHooks(srv *daemon.Server, enabled bool, logger *log.Logger, syncer *claude.Syncer) {
 	if !enabled {
 		return
 	}
-	hook := hooks.DefaultHook{Logger: logger}
+	var hook hooks.ClaudeHook
+	if syncer != nil {
+		// GOTCHA Go: NO envolver un *Syncer nil en la interfaz claudeSyncer
+		// (interfaz con puntero nil tipado != nil → panic al delegar).
+		hook = hooks.SyncingHook{DefaultHook: hooks.DefaultHook{Logger: logger}, Syncer: syncer}
+	} else {
+		hook = hooks.DefaultHook{Logger: logger}
+	}
 	srv.Register("POST /v1/hooks/claude/session-start", hooks.SessionStartHandler(hook))
-	srv.Register("POST /v1/hooks/claude/session-stop", hooks.SessionStopHandler(hook))
+	srv.Register("POST /v1/hooks/claude/session-end", hooks.SessionEndHandler(hook))
 	srv.Register("POST /v1/hooks/claude/pre-compact", hooks.PreCompactHandler(hook))
 }
 
@@ -449,5 +467,50 @@ func cmdConnect(args []string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "shim %s en %s\n", verb, res.PluginPath)
 	fmt.Fprintln(stdout, "\nActivación: reiniciá opencode para que cargue el plugin.")
 	fmt.Fprintln(stdout, "Kill switch: MEMWALLET_DISABLED=1 apaga el shim sin desinstalarlo (RF-9).")
+	return nil
+}
+
+// --- hooks claude (RF-14, REQ-14.5) -----------------------------------------
+
+// cmdHooks despacha `memwallet hooks install|uninstall`: agrega/revierte el
+// hook SessionEnd en ~/.claude/settings.json (path con override
+// MEMWALLET_CLAUDE_SETTINGS, ADR-0012). BaseURL = daemon.DefaultURL() (env
+// MEMWALLET_URL, default loopback). hooks install NO enciende el daemon
+// (proceso separado): imprime la activación con --hooks-claude.
+func cmdHooks(args []string, stdout io.Writer) error {
+	if len(args) != 1 || (args[0] != "install" && args[0] != "uninstall") {
+		return errors.New("hooks: uso: memwallet hooks install|uninstall")
+	}
+	baseURL := daemon.DefaultURL()
+	switch args[0] {
+	case "install":
+		res, err := claude.InstallHooks(claude.InstallOptions{BaseURL: baseURL})
+		if err != nil {
+			return fmt.Errorf("hooks install: %w", err)
+		}
+		verb := "actualizado"
+		if res.Added {
+			verb = "instalado"
+		}
+		fmt.Fprintf(stdout, "hook SessionEnd %s en %s\n", verb, res.Path)
+		fmt.Fprintf(stdout, "URL del hook: %s\n", res.HookURL)
+		fmt.Fprintln(stdout, "\nActivación: corré el daemon con --hooks-claude o MEMWALLET_HOOKS_CLAUDE=1")
+		fmt.Fprintln(stdout, "para registrar las rutas /v1/hooks/claude/* (RF-14).")
+		return nil
+	case "uninstall":
+		res, err := claude.UninstallHooks(claude.InstallOptions{BaseURL: baseURL})
+		if err != nil {
+			return fmt.Errorf("hooks uninstall: %w", err)
+		}
+		switch {
+		case res.Restored:
+			fmt.Fprintf(stdout, "hook SessionEnd removido de %s (settings restaurado del backup)\n", res.Path)
+		case res.Removed:
+			fmt.Fprintf(stdout, "hook SessionEnd removido de %s (best-effort)\n", res.Path)
+		default:
+			fmt.Fprintf(stdout, "no había hook de memwallet en %s (nada que remover)\n", res.Path)
+		}
+		return nil
+	}
 	return nil
 }

@@ -44,12 +44,49 @@ func (r *SessionRepo) CreateSession(ctx context.Context, p CreateSessionParams) 
 	sess.ProjectID = projectID
 	sess.Agent = p.Agent
 	sess.Model = p.Model
+	sess.ExternalID = p.ExternalID
 	sess.StartedAt = now
 	err = r.db.QueryRowContext(ctx, `
-		INSERT INTO sessions (project_id, agent, model, started_at) VALUES (?, ?, ?, ?)
-		RETURNING id`, projectID, p.Agent, p.Model, encodeTime(now)).Scan(&sess.ID)
+		INSERT INTO sessions (project_id, agent, model, external_id, started_at) VALUES (?, ?, ?, ?, ?)
+		RETURNING id`, projectID, p.Agent, p.Model, p.ExternalID, encodeTime(now)).Scan(&sess.ID)
 	if err != nil {
 		return Session{}, fmt.Errorf("store: insert sesión: %w", err)
+	}
+	return sess, nil
+}
+
+// sessionSelect es la proyección canónica de la tabla sessions (incluye
+// external_id desde 0003): el orden DEBE coincidir con sessionScan.
+const sessionSelect = `SELECT id, project_id, sprint_id, agent, model, external_id, started_at, ended_at
+	FROM sessions`
+
+// sessionScan mapea una fila de sessionSelect a Session.
+func sessionScan(sc rowScanner) (Session, error) {
+	var (
+		sess     Session
+		sprintID sql.NullInt64
+		extID    sql.NullString
+		started  string
+		ended    sql.NullString
+	)
+	err := sc.Scan(
+		&sess.ID, &sess.ProjectID, &sprintID, &sess.Agent, &sess.Model,
+		&extID, &started, &ended,
+	)
+	if err != nil {
+		return Session{}, err
+	}
+	if sprintID.Valid {
+		sess.SprintID = &sprintID.Int64
+	}
+	if extID.Valid {
+		sess.ExternalID = &extID.String
+	}
+	if sess.StartedAt, err = decodeTime(started); err != nil {
+		return Session{}, err
+	}
+	if sess.EndedAt, err = decodeNullableTime(ended); err != nil {
+		return Session{}, err
 	}
 	return sess, nil
 }
@@ -59,30 +96,28 @@ func (r *SessionRepo) CreateSession(ctx context.Context, p CreateSessionParams) 
 // para conocer el MODEL de la sesión (el request no duplica model, design
 // §2) y el estado abierto/cerrado antes de precio. Error: ErrNotFound.
 func (r *SessionRepo) SessionByID(ctx context.Context, id int64) (Session, error) {
-	var (
-		sess     Session
-		sprintID sql.NullInt64
-		started  string
-		ended    sql.NullString
-	)
-	err := r.db.QueryRowContext(ctx, `
-		SELECT id, project_id, sprint_id, agent, model, started_at, ended_at
-		FROM sessions WHERE id = ?`, id,
-	).Scan(&sess.ID, &sess.ProjectID, &sprintID, &sess.Agent, &sess.Model, &started, &ended)
+	sess, err := sessionScan(r.db.QueryRowContext(ctx,
+		sessionSelect+` WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, fmt.Errorf("%w: sesión %d", ErrNotFound, id)
 	}
 	if err != nil {
 		return Session{}, fmt.Errorf("store: leer sesión %d: %w", id, err)
 	}
-	if sprintID.Valid {
-		sess.SprintID = &sprintID.Int64
+	return sess, nil
+}
+
+// SessionByExternalID devuelve la sesión cuyo external_id matchea (D1,
+// REQ-14.3): dedupe por sessionId del transcript de CC. Error: ErrNotFound
+// si no existe (el índice UNIQUE parcial de 0003 excluye los NULLs).
+func (r *SessionRepo) SessionByExternalID(ctx context.Context, externalID string) (Session, error) {
+	sess, err := sessionScan(r.db.QueryRowContext(ctx,
+		sessionSelect+` WHERE external_id = ?`, externalID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, fmt.Errorf("%w: external_id %q", ErrNotFound, externalID)
 	}
-	if sess.StartedAt, err = decodeTime(started); err != nil {
-		return Session{}, err
-	}
-	if sess.EndedAt, err = decodeNullableTime(ended); err != nil {
-		return Session{}, err
+	if err != nil {
+		return Session{}, fmt.Errorf("store: leer sesión por external_id %q: %w", externalID, err)
 	}
 	return sess, nil
 }

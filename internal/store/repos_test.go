@@ -154,6 +154,72 @@ func TestCreateSession(t *testing.T) {
 	})
 }
 
+// TestSessionByExternalID cubre el dedupe por external_id (D1, REQ-14.3):
+// lookup con ErrNotFound, NULLs fuera del índice, UNIQUE parcial como
+// guarda-races de dos SessionEnd concurrentes.
+func TestSessionByExternalID(t *testing.T) {
+	s := setupStore(t)
+	repo := NewSessionRepo(s.DB())
+
+	ext := "d3f1d7e2-1111-4a5b-9c0d-000000000001"
+	sess := mustSession(t, repo, CreateSessionParams{
+		ProjectName: "personal", RootPath: `C:\projects\personal`,
+		Agent: "claude-code", Model: "claude-opus-4-8", ExternalID: &ext,
+	})
+
+	t.Run("encuentra por external_id", func(t *testing.T) {
+		got, err := repo.SessionByExternalID(context.Background(), ext)
+		if err != nil {
+			t.Fatalf("SessionByExternalID() error = %v", err)
+		}
+		if got.ID != sess.ID || got.Agent != "claude-code" || got.Model != "claude-opus-4-8" {
+			t.Errorf("sesión = %+v, want id %d agent claude-code", got, sess.ID)
+		}
+		if got.ExternalID == nil || *got.ExternalID != ext {
+			t.Errorf("external_id = %v, want %q", got.ExternalID, ext)
+		}
+	})
+
+	t.Run("external_id inexistente da ErrNotFound", func(t *testing.T) {
+		if _, err := repo.SessionByExternalID(context.Background(), "no-existe"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("sin external_id no matchea (NULL excluido del índice)", func(t *testing.T) {
+		if _, err := repo.SessionByExternalID(context.Background(), ""); !errors.Is(err, ErrNotFound) {
+			t.Errorf("error = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("external_id duplicado da error (UNIQUE parcial, D1)", func(t *testing.T) {
+		_, err := repo.CreateSession(context.Background(), CreateSessionParams{
+			ProjectName: "personal", RootPath: `C:\projects\personal`,
+			Agent: "claude-code", Model: "claude-opus-4-8", ExternalID: &ext,
+		})
+		if err == nil {
+			t.Error("CreateSession con external_id duplicado = nil error, want UNIQUE constraint failure")
+		}
+	})
+
+	t.Run("shim sin external_id la crea y la reporta nil", func(t *testing.T) {
+		shim := mustSession(t, repo, CreateSessionParams{
+			ProjectName: "personal", RootPath: `C:\projects\personal`,
+			Agent: "opencode", Model: "kimi-k3",
+		})
+		if shim.ExternalID != nil {
+			t.Errorf("external_id = %v, want nil (shim)", shim.ExternalID)
+		}
+		got, err := repo.SessionByID(context.Background(), shim.ID)
+		if err != nil {
+			t.Fatalf("SessionByID() error = %v", err)
+		}
+		if got.ExternalID != nil {
+			t.Errorf("SessionByID external_id = %v, want nil", got.ExternalID)
+		}
+	})
+}
+
 // TestCloseSession cubre RF-5: cierre con nota de contexto (fact/session/shim)
 // o sin nota.
 func TestCloseSession(t *testing.T) {

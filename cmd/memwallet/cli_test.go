@@ -434,7 +434,7 @@ func TestCmdConnectSubcomandoInvalido(t *testing.T) {
 // rutas /v1/hooks/claude/*.
 const (
 	hookBodyStart = `{"session_id":"s1","source":"startup","action":"startup","cwd":"/repo","hook_event_name":"SessionStart","stop_hook_active":false}`
-	hookBodyStop  = `{"session_id":"s1","source":"exit","action":"exit","cwd":"/repo","hook_event_name":"SessionStop","stop_hook_active":false}`
+	hookBodyEnd   = `{"session_id":"s1","transcript_path":"/repo/.claude/projects/abc/s1.jsonl","cwd":"/repo","hook_event_name":"SessionEnd","reason":"end_turn"}`
 	hookBodyPre   = `{"session_id":"s1","transcript_path":"/repo/.claude/transcripts/s1.jsonl","action":"compact","cwd":"/repo","hook_event_name":"PreCompact","stop_hook_active":true}`
 )
 
@@ -454,12 +454,12 @@ func TestHooksClaudeRegistro(t *testing.T) {
 	}{
 		// Flag/env off (default): rutas inexistentes → 404.
 		{"off: session-start 404", false, "/v1/hooks/claude/session-start", hookBodyStart, http.StatusNotFound},
-		{"off: session-stop 404", false, "/v1/hooks/claude/session-stop", hookBodyStop, http.StatusNotFound},
+		{"off: session-end 404", false, "/v1/hooks/claude/session-end", hookBodyEnd, http.StatusNotFound},
 		{"off: pre-compact 404", false, "/v1/hooks/claude/pre-compact", hookBodyPre, http.StatusNotFound},
 
 		// Flag/env on: payloads oficiales → SIEMPRE 204 (R4, esqueleto).
 		{"on: session-start 204", true, "/v1/hooks/claude/session-start", hookBodyStart, http.StatusNoContent},
-		{"on: session-stop 204", true, "/v1/hooks/claude/session-stop", hookBodyStop, http.StatusNoContent},
+		{"on: session-end 204", true, "/v1/hooks/claude/session-end", hookBodyEnd, http.StatusNoContent},
 		{"on: pre-compact 204", true, "/v1/hooks/claude/pre-compact", hookBodyPre, http.StatusNoContent},
 
 		// Flag/env on: tolerancia a campos extra (CC puede agregar campos sin
@@ -473,7 +473,7 @@ func TestHooksClaudeRegistro(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := setupDaemonServerCLI(t)
-			registerClaudeHooks(srv, tc.enabled, nil)
+			registerClaudeHooks(srv, tc.enabled, nil, nil)
 			resp, err := http.Post("http://"+srv.Addr()+tc.route, "application/json", strings.NewReader(tc.body))
 			if err != nil {
 				t.Fatalf("POST %s: %v", tc.route, err)
@@ -518,5 +518,74 @@ func TestHooksClaudeEnabledEnv(t *testing.T) {
 func TestRunDaemonFlagInvalido(t *testing.T) {
 	if code := runDaemon([]string{"--bogus"}, io.Discard); code != exitUsage {
 		t.Errorf("runDaemon(--bogus) code = %d, want %d", code, exitUsage)
+	}
+}
+
+// --- hooks install|uninstall (RF-14, REQ-14.5) ------------------------------
+
+// TestCmdHooksInstallUninstall cubre el ciclo completo sobre un settings
+// temporal (env MEMWALLET_CLAUDE_SETTINGS, ADR-0012): install escribe el
+// hook SessionEnd + allowlist y documenta la activación; uninstall lo
+// revierte.
+func TestCmdHooksInstallUninstall(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	t.Setenv("MEMWALLET_CLAUDE_SETTINGS", settingsPath)
+
+	// Uninstall sin instalación previa → no-op sin error.
+	code, stdout, stderr := runCLI(t, nil, "hooks", "uninstall")
+	if code != exitOK {
+		t.Fatalf("uninstall sin instalar: code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "nada que remover") {
+		t.Errorf("stdout = %q, want aviso de no-op", stdout)
+	}
+
+	// Install → escribe el hook y documenta la activación.
+	code, stdout, stderr = runCLI(t, nil, "hooks", "install")
+	if code != exitOK {
+		t.Fatalf("install: code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{"hook SessionEnd instalado", "MEMWALLET_HOOKS_CLAUDE=1"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout no contiene %q:\n%s", want, stdout)
+		}
+	}
+	data, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("ReadFile(settings) error = %v", err)
+	}
+	if !strings.Contains(string(data), "/v1/hooks/claude/session-end") {
+		t.Errorf("settings no contiene el hook session-end:\n%s", data)
+	}
+
+	// Uninstall → best-effort (no había backup: settings original ausente).
+	code, stdout, stderr = runCLI(t, nil, "hooks", "uninstall")
+	if code != exitOK {
+		t.Fatalf("uninstall: code = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "best-effort") {
+		t.Errorf("stdout = %q, want confirmación best-effort", stdout)
+	}
+	data, err = os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("ReadFile(settings) error = %v", err)
+	}
+	if strings.Contains(string(data), "/v1/hooks/claude/session-end") {
+		t.Errorf("settings aún contiene el hook tras uninstall:\n%s", data)
+	}
+}
+
+// TestCmdHooksSubcomandoInvalido verifica el uso del subcomando hooks.
+func TestCmdHooksSubcomandoInvalido(t *testing.T) {
+	code, _, stderr := runCLI(t, nil, "hooks")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "hooks install|uninstall") {
+		t.Errorf("stderr = %q, want uso de hooks", stderr)
+	}
+	code, _, _ = runCLI(t, nil, "hooks", "frobnicate")
+	if code != exitError {
+		t.Errorf("hooks frobnicate code = %d, want %d", code, exitError)
 	}
 }

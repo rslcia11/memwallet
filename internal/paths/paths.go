@@ -17,6 +17,10 @@ const dataDirName = ".memwallet"
 // envHomeOverride es la variable de entorno que anula la resolución del home.
 const envHomeOverride = "MEMWALLET_HOME"
 
+// envClaudeSettingsOverride anula la ruta del settings.json de Claude Code
+// (tests, instalaciones custom). ADR-0012, mismo patrón que MEMWALLET_HOME.
+const envClaudeSettingsOverride = "MEMWALLET_CLAUDE_SETTINGS"
+
 // DataDir devuelve la ruta absoluta del directorio de datos (~/.memwallet),
 // resolviendo el home según la plataforma (ADR-0012):
 //   - Windows: %USERPROFILE%
@@ -33,7 +37,17 @@ func dataDirFor(goos string, getenv func(string) string) (string, error) {
 	if h := getenv(envHomeOverride); h != "" {
 		return filepath.Join(h, dataDirName), nil
 	}
+	home, err := userHome(goos, getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, dataDirName), nil
+}
 
+// userHome resuelve el home del usuario según la plataforma (ADR-0012):
+// %USERPROFILE% en Windows, $HOME en Unix/WSL, con fallback a la API
+// estándar os.UserHomeDir() (cubre casos borde de entorno).
+func userHome(goos string, getenv func(string) string) (string, error) {
 	var home string
 	switch goos {
 	case "windows":
@@ -42,14 +56,35 @@ func dataDirFor(goos string, getenv func(string) string) (string, error) {
 		home = getenv("HOME")
 	}
 	if home == "" {
-		// Fallback a la API estándar (cubre casos borde de entorno).
 		uh, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("paths: no se pudo resolver el home del usuario: %w", err)
 		}
 		home = uh
 	}
-	return filepath.Join(home, dataDirName), nil
+	return home, nil
+}
+
+// ClaudeSettingsPath devuelve la ruta del settings.json de Claude Code
+// (~/.claude/settings.json): %USERPROFILE% en Windows, $HOME en Unix/WSL
+// (mismo criterio ADR-0012). MEMWALLET_CLAUDE_SETTINGS tiene prioridad
+// (tests, instalaciones custom). La usa el instalador de hooks de CC
+// (internal/claude/install.go).
+func ClaudeSettingsPath() (string, error) {
+	return claudeSettingsPathFor(runtime.GOOS, os.Getenv)
+}
+
+// claudeSettingsPathFor es la versión inyectable de ClaudeSettingsPath
+// (patrón dataDirFor, ADR-0012).
+func claudeSettingsPathFor(goos string, getenv func(string) string) (string, error) {
+	if p := getenv(envClaudeSettingsOverride); p != "" {
+		return p, nil
+	}
+	home, err := userHome(goos, getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".claude", "settings.json"), nil
 }
 
 // EnsureDataDir crea ~/.memwallet si no existe (idempotente).

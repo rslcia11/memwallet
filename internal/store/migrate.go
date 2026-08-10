@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"fmt"
 	"sort"
@@ -119,10 +120,15 @@ func (s *Store) appliedVersions(ctx context.Context) (map[int64]bool, error) {
 
 // applyMigration ejecuta UNA migración completa en una transacción:
 // DDL + INSERT de versión. Falla → rollback total (sin dirty-flag).
+// Si el SQL declara el marker "-- requires_fk_off" (table-rebuild con FKs
+// self-referenciales, D4), delega en applyMigrationFKOff.
 func (s *Store) applyMigration(ctx context.Context, m migrationFile) error {
 	sqlBytes, err := migrationsFS.ReadFile(m.path)
 	if err != nil {
 		return fmt.Errorf("store: leer %s: %w", m.path, err)
+	}
+	if requiresFKOff(sqlBytes) {
+		return s.applyMigrationFKOff(ctx, m, string(sqlBytes))
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -130,8 +136,51 @@ func (s *Store) applyMigration(ctx context.Context, m migrationFile) error {
 		return fmt.Errorf("store: begin tx %s: %w", m.name, err)
 	}
 	defer func() { _ = tx.Rollback() }() // no-op tras Commit
+	return s.runMigrationTx(ctx, tx, m, string(sqlBytes))
+}
 
-	if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
+// requiresFKOff detecta el marker "-- requires_fk_off" en la primera línea
+// del archivo de migración (D4).
+func requiresFKOff(sqlBytes []byte) bool {
+	line := string(sqlBytes)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	return strings.HasPrefix(strings.TrimSpace(line), "-- requires_fk_off")
+}
+
+// applyMigrationFKOff aplica una migración con PRAGMA foreign_keys=OFF:
+// los table-rebuilds (0002) exigen FK off FUERA de la transacción (no-op
+// dentro de una tx en SQLite). Se usa una conexión dedicada y se restaura
+// el pragma con defer: foreign_keys es estado por conexión y el DSN lo
+// aplica al CREAR la conexión, no al reutilizarla del pool (GOTCHA D4).
+func (s *Store) applyMigrationFKOff(ctx context.Context, m migrationFile, sqlText string) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("store: conn dedicada %s: %w", m.name, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return fmt.Errorf("store: foreign_keys=OFF %s: %w", m.name, err)
+	}
+	// Restaurar con Background (no el ctx de la migración, que ya puede
+	// estar cancelado) y ANTES de devolver: sin esto el pool entrega
+	// conexiones con FK off.
+	defer func() { _, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`) }()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin tx %s: %w", m.name, err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op tras Commit
+	return s.runMigrationTx(ctx, tx, m, sqlText)
+}
+
+// runMigrationTx ejecuta el DDL de la migración + el INSERT de versión
+// dentro de la tx (misma atomicidad ADR-0003: falla → rollback completo).
+func (s *Store) runMigrationTx(ctx context.Context, tx *sql.Tx, m migrationFile, sqlText string) error {
+	if _, err := tx.ExecContext(ctx, sqlText); err != nil {
 		return fmt.Errorf("store: aplicar migración %s: %w", m.name, err)
 	}
 	now := encodeTime(time.Now())

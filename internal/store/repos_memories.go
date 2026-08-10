@@ -31,7 +31,7 @@ const memoryColumns = `id, project_id, session_id, type, scope, source, content,
 var (
 	validMemoryTypes   = map[string]bool{"fact": true, "pattern": true, "lesson": true, "decision": true}
 	validMemoryScopes  = map[string]bool{"project": true, "sprint": true, "session": true}
-	validMemorySources = map[string]bool{"shim": true, "manual": true}
+	validMemorySources = map[string]bool{"shim": true, "manual": true, "claude-code": true}
 )
 
 // SaveMemory persiste una memoria. El content ya llega redactado desde el

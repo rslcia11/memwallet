@@ -3,17 +3,20 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"memwallet/internal/claude"
 )
 
 // spyHook captura los payloads que recibe el hook (verificación de que el
 // handler decodifica y despacha correctamente).
 type spyHook struct {
 	start []SessionStartPayload
-	stop  []SessionStopPayload
+	end   []SessionEndPayload
 	pre   []PreCompactPayload
 }
 
@@ -21,8 +24,8 @@ func (s *spyHook) SessionStart(_ context.Context, p SessionStartPayload) error {
 	s.start = append(s.start, p)
 	return nil
 }
-func (s *spyHook) SessionStop(_ context.Context, p SessionStopPayload) error {
-	s.stop = append(s.stop, p)
+func (s *spyHook) SessionEnd(_ context.Context, p SessionEndPayload) error {
+	s.end = append(s.end, p)
 	return nil
 }
 func (s *spyHook) PreCompact(_ context.Context, p PreCompactPayload) error {
@@ -30,9 +33,9 @@ func (s *spyHook) PreCompact(_ context.Context, p PreCompactPayload) error {
 	return nil
 }
 
-// TestHooksSiempre204 verifica el contrato del esqueleto (design §8, R4):
-// payload válido → SIEMPRE 204, sin body, con el payload despachado al
-// hook (tabla de las tres rutas).
+// TestHooksSiempre204 verifica el contrato (design §8, R4): payload válido
+// → SIEMPRE 204, sin body, con el payload despachado al hook (tabla de las
+// tres rutas).
 func TestHooksSiempre204(t *testing.T) {
 	spy := &spyHook{}
 	cases := []struct {
@@ -46,9 +49,9 @@ func TestHooksSiempre204(t *testing.T) {
 			body:    `{"session_id":"s1","source":"startup","action":"startup","cwd":"/repo","hook_event_name":"SessionStart","stop_hook_active":false}`,
 		},
 		{
-			name:    "session-stop",
-			handler: SessionStopHandler(spy),
-			body:    `{"session_id":"s1","source":"exit","action":"exit","cwd":"/repo","hook_event_name":"SessionStop","stop_hook_active":false}`,
+			name:    "session-end",
+			handler: SessionEndHandler(spy),
+			body:    `{"session_id":"s1","transcript_path":"/repo/.claude/projects/abc/s1.jsonl","cwd":"/repo","hook_event_name":"SessionEnd","reason":"end_turn"}`,
 		},
 		{
 			name:    "pre-compact",
@@ -70,12 +73,13 @@ func TestHooksSiempre204(t *testing.T) {
 		})
 	}
 
-	// Los payloads llegaron al hook con los campos oficiales (design §8).
+	// Los payloads llegaron al hook con los campos oficiales (design §8,
+	// SessionEnd realineado REQ-14.4).
 	if len(spy.start) != 1 || spy.start[0].SessionID != "s1" || spy.start[0].HookEventName != "SessionStart" {
 		t.Errorf("SessionStart no despachado correctamente: %+v", spy.start)
 	}
-	if len(spy.stop) != 1 || spy.stop[0].Source != "exit" {
-		t.Errorf("SessionStop no despachado correctamente: %+v", spy.stop)
+	if len(spy.end) != 1 || spy.end[0].TranscriptPath == "" || spy.end[0].Reason != "end_turn" {
+		t.Errorf("SessionEnd no despachado correctamente: %+v", spy.end)
 	}
 	if len(spy.pre) != 1 || spy.pre[0].TranscriptPath == "" || spy.pre[0].HookEventName != "PreCompact" {
 		t.Errorf("PreCompact no despachado correctamente: %+v", spy.pre)
@@ -136,5 +140,64 @@ func TestDefaultHookNoFallar(t *testing.T) {
 	SessionStartHandler(h).ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, esperaba 204", rec.Code)
+	}
+}
+
+// fakeSyncer implementa claudeSyncer (la interfaz mínima de SyncingHook):
+// registra las SyncParams recibidas y devuelve el error configurado.
+type fakeSyncer struct {
+	calls []claude.SyncParams
+	err   error
+}
+
+func (f *fakeSyncer) SyncSession(_ context.Context, p claude.SyncParams) error {
+	f.calls = append(f.calls, p)
+	return f.err
+}
+
+// TestSyncingHookDelegaAlSyncer verifica que SyncingHook traduce el payload
+// SessionEnd a SyncParams y delega al syncer (design §6, ADR-0013).
+func TestSyncingHookDelegaAlSyncer(t *testing.T) {
+	sync := &fakeSyncer{}
+	h := SyncingHook{DefaultHook: DefaultHook{}, Syncer: sync}
+
+	if err := h.SessionEnd(context.Background(), SessionEndPayload{
+		SessionID:      "s1",
+		TranscriptPath: "/repo/.claude/projects/abc/s1.jsonl",
+		Cwd:            "/repo",
+		Reason:         "end_turn",
+	}); err != nil {
+		t.Fatalf("SessionEnd() error = %v", err)
+	}
+
+	if len(sync.calls) != 1 {
+		t.Fatalf("SyncSession llamadas = %d, want 1", len(sync.calls))
+	}
+	p := sync.calls[0]
+	if p.SessionID != "s1" || p.TranscriptPath != "/repo/.claude/projects/abc/s1.jsonl" || p.Cwd != "/repo" {
+		t.Errorf("SyncParams = %+v, want s1 con transcript y cwd", p)
+	}
+}
+
+// TestSyncingHookSinSyncerNoFallar: sin syncer configurado (v0.1) se
+// comporta como el esqueleto (nunca falla, R4).
+func TestSyncingHookSinSyncerNoFallar(t *testing.T) {
+	h := SyncingHook{} // Syncer nil
+	if err := h.SessionEnd(context.Background(), SessionEndPayload{SessionID: "s1"}); err != nil {
+		t.Fatalf("SessionEnd() sin syncer = error %v, want nil", err)
+	}
+}
+
+// TestSyncingHookErrorNoRompe204: aunque el syncer falle (transcript
+// inexistente, DB caída), el handler responde 204 — la sesión de CC nunca
+// se rompe (R4, REQ-14.4).
+func TestSyncingHookErrorNoRompe204(t *testing.T) {
+	h := SyncingHook{DefaultHook: DefaultHook{}, Syncer: &fakeSyncer{err: errors.New("boom")}}
+	req := httptest.NewRequest(http.MethodPost, "/v1/hooks/claude/session-end",
+		strings.NewReader(`{"session_id":"s1","transcript_path":"/nope.jsonl","cwd":"/r","hook_event_name":"SessionEnd","reason":"end_turn"}`))
+	rec := httptest.NewRecorder()
+	SessionEndHandler(h).ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, esperaba 204 (best-effort R4)", rec.Code)
 	}
 }

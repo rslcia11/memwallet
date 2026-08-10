@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // openTempDB abre una base nueva sobre un archivo temporal (las pruebas de
@@ -52,16 +53,42 @@ func TestMigrateFromScratch(t *testing.T) {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	// La versión 0001 quedó registrada una sola vez.
-	var version int64
-	var name string
-	if err := s.db.QueryRow(
-		`SELECT version, name FROM schema_migrations ORDER BY version`,
-	).Scan(&version, &name); err != nil {
-		t.Fatalf("schema_migrations vacía: %v", err)
+	// Las versiones 0001-0003 quedaron registradas una sola vez.
+	rows, err := s.db.Query(`SELECT version, name FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 1 || name != "0001_init" {
-		t.Errorf("schema_migrations = (%d, %q), want (1, \"0001_init\")", version, name)
+	defer rows.Close()
+	wantMigrations := []struct {
+		version int64
+		name    string
+	}{
+		{1, "0001_init"},
+		{2, "0002_memories_source_claude"},
+		{3, "0003_sessions_external_id"},
+	}
+	var got int
+	for rows.Next() {
+		var v int64
+		var n string
+		if err := rows.Scan(&v, &n); err != nil {
+			t.Fatalf("scan schema_migrations: %v", err)
+		}
+		if got >= len(wantMigrations) {
+			t.Errorf("migración extra registrada: (%d, %q)", v, n)
+			got++
+			continue
+		}
+		if w := wantMigrations[got]; v != w.version || n != w.name {
+			t.Errorf("schema_migrations[%d] = (%d, %q), want (%d, %q)", got, v, n, w.version, w.name)
+		}
+		got++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows error: %v", err)
+	}
+	if got != len(wantMigrations) {
+		t.Errorf("schema_migrations registradas = %d, want %d", got, len(wantMigrations))
 	}
 
 	// Todas las tablas del design §2 (más schema_migrations del runner).
@@ -82,10 +109,11 @@ func TestMigrateFromScratch(t *testing.T) {
 		}
 	}
 
-	// Los 6 índices explícitos del design §2.
+	// Los 7 índices explícitos del design §2 + idx_sessions_external_id (D1).
 	wantIndexes := []string{
 		"idx_sessions_project", "idx_requests_session", "idx_requests_ts",
 		"idx_memories_project", "idx_memories_session", "idx_memories_invalid",
+		"idx_sessions_external_id",
 	}
 	for _, idx := range wantIndexes {
 		var cnt int
@@ -168,8 +196,8 @@ func TestMigrateIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations error = %v", err)
 	}
-	if n != 1 {
-		t.Errorf("schema_migrations tiene %d filas, want 1", n)
+	if n != 3 {
+		t.Errorf("schema_migrations tiene %d filas, want 3", n)
 	}
 }
 
@@ -200,6 +228,127 @@ func TestMigrateKeepsData(t *testing.T) {
 	}
 	if got != `C:\projects\personal` {
 		t.Errorf("root_path = %q, want datos intactos", got)
+	}
+}
+
+// TestMigrateUpgradeKeepsData verifica el upgrade real 0001 → 0003 (D4,
+// REQ-14.6): una DB en la versión 0001 con datos, al aplicar Migrate(),
+// conserva los datos (aditivo), amplía el CHECK de memories.source y deja
+// el pool con PRAGMA foreign_keys=1 (restaurado tras el FK-off, GOTCHA D4).
+func TestMigrateUpgradeKeepsData(t *testing.T) {
+	s := openTempDB(t)
+
+	// Aplicar SOLO la migración 0001 + registrar la versión 1 a mano.
+	if _, err := s.db.Exec(createMigrationsTable); err != nil {
+		t.Fatalf("crear schema_migrations: %v", err)
+	}
+	b, err := migrationsFS.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("ReadFile(0001) error = %v", err)
+	}
+	if _, err := s.db.Exec(string(b)); err != nil {
+		t.Fatalf("aplicar 0001 manual: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '0001_init', ?)`,
+		encodeTime(time.Now()),
+	); err != nil {
+		t.Fatalf("registrar versión 1: %v", err)
+	}
+
+	// Insertar datos de la era 0001 (proyecto + memoria shim) con una
+	// invalidación self-referencial: el rebuild de 0002 (DROP de la tabla
+	// con FK self-ref) FALLA con foreign_keys=ON — por eso exige FK-off.
+	if _, err := s.db.Exec(
+		`INSERT INTO projects (id, name, root_path, created_at) VALUES (1, 'personal', ?, ?)`,
+		`C:\projects\personal`, encodeTime(time.Now()),
+	); err != nil {
+		t.Fatalf("insert proyecto: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO memories (id, project_id, type, scope, source, content, created_at)
+		 VALUES (1, 1, 'fact', 'session', 'shim', 'nota de la era 0001', ?)`,
+		encodeTime(time.Now()),
+	); err != nil {
+		t.Fatalf("insert memoria shim: %v", err)
+	}
+	// m2 invalida a m1 (invalidated_by → memories(id)): con FK ON el DROP
+	// de la tabla falla; el runner FK-off es el que permite el rebuild.
+	if _, err := s.db.Exec(
+		`INSERT INTO memories (id, project_id, type, scope, source, content, invalidated_by, created_at)
+		 VALUES (2, 1, 'fact', 'session', 'shim', 'invalida a m1', 1, ?)`,
+		encodeTime(time.Now()),
+	); err != nil {
+		t.Fatalf("insert memoria invalidadora: %v", err)
+	}
+
+	// Migrate() aplica 0002 (rebuild con FK-off) y 0003.
+	if err := s.Migrate(); err != nil {
+		t.Fatalf("Migrate() upgrade error = %v", err)
+	}
+
+	// Los datos de la era 0001 siguen intactos.
+	var content string
+	if err := s.db.QueryRow(`SELECT content FROM memories WHERE id = 1`).Scan(&content); err != nil {
+		t.Fatalf("memoria 0001 perdida: %v", err)
+	}
+	if content != "nota de la era 0001" {
+		t.Errorf("content = %q, want intacto", content)
+	}
+
+	// El CHECK ampliado acepta 'claude-code' (REQ-14.6).
+	if _, err := s.db.Exec(
+		`INSERT INTO memories (project_id, type, scope, source, content, created_at)
+		 VALUES (1, 'fact', 'session', 'claude-code', 'nota cc', ?)`,
+		encodeTime(time.Now()),
+	); err != nil {
+		t.Errorf("INSERT source='claude-code' error = %v, want OK (CHECK ampliado)", err)
+	}
+
+	// Un source inválido sigue rechazado por el CHECK.
+	if _, err := s.db.Exec(
+		`INSERT INTO memories (project_id, type, scope, source, content, created_at)
+		 VALUES (1, 'fact', 'session', 'bogus', 'x', ?)`,
+		encodeTime(time.Now()),
+	); err == nil {
+		t.Error("INSERT source='bogus' = nil error, want CHECK constraint failure")
+	}
+
+	// El pool quedó con foreign_keys=1 (restaurado tras el FK-off, D4).
+	var fk string
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("query PRAGMA foreign_keys: %v", err)
+	}
+	if fk != "1" {
+		t.Errorf("PRAGMA foreign_keys = %q, want 1 (pool restaurado)", fk)
+	}
+
+	// La FK sigue ENFORZADA: una memoria con project_id inexistente falla.
+	if _, err := s.db.Exec(
+		`INSERT INTO memories (project_id, type, scope, source, content, created_at)
+		 VALUES (99999, 'fact', 'session', 'shim', 'x', ?)`,
+		encodeTime(time.Now()),
+	); err == nil {
+		t.Error("INSERT con project_id inexistente = nil error, want FK constraint failure")
+	}
+
+	// El índice UNIQUE parcial de 0003 existe y permite NULLs duplicados.
+	var cnt int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sessions_external_id'`,
+	).Scan(&cnt); err != nil {
+		t.Fatalf("query idx_sessions_external_id: %v", err)
+	}
+	if cnt != 1 {
+		t.Error("idx_sessions_external_id no existe")
+	}
+	// Dos sesiones sin external_id (NULL) no colisionan en el UNIQUE parcial.
+	if _, err := s.db.Exec(
+		`INSERT INTO sessions (project_id, agent, model, started_at) VALUES (1, 'opencode', 'm', ?),
+		 (1, 'opencode', 'm', ?)`,
+		encodeTime(time.Now()), encodeTime(time.Now()),
+	); err != nil {
+		t.Errorf("INSERT sesiones NULL external_id error = %v, want OK (UNIQUE parcial)", err)
 	}
 }
 

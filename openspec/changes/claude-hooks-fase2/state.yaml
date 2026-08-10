@@ -1,0 +1,14 @@
+# DAG state — claude-hooks-fase2
+# Inicializado 2026-08-10 por sdd-propose.
+id: claude-hooks-fase2
+status: in_progress
+
+phases:
+  exploration: done    # exploración cerrada por el orchestrator (evidencia local + docs oficiales)
+  proposal:    done    # proposal.md creado
+  spec:        done    # spec.md creado
+  design:      done
+  tasks:       done
+  apply:       done    # T-1..T-20 completos (ver tasks.md); tests verdes 2026-08-10
+  verify:      done    # PASS WITH WARNINGS: 16/16 escenarios COMPLIANT, lint 0 issues (ver verify-report.md)
+  archive:     pending

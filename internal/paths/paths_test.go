@@ -113,6 +113,85 @@ func TestPathDerivations(t *testing.T) {
 	}
 }
 
+// TestClaudeSettingsPathFor verifica la resolución de ~/.claude/settings.json
+// por plataforma (T-8, REQ-14.5): %USERPROFILE% en Windows, $HOME en
+// Unix/WSL, con override MEMWALLET_CLAUDE_SETTINGS. Table-driven y portátil.
+func TestClaudeSettingsPathFor(t *testing.T) {
+	tests := []struct {
+		name   string
+		goos   string
+		env    map[string]string
+		want   string
+		hasErr bool
+	}{
+		{
+			name: "windows usa USERPROFILE",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\founder`},
+			want: filepath.Join(`C:\Users\founder`, ".claude", "settings.json"),
+		},
+		{
+			name: "unix usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", ".claude", "settings.json"),
+		},
+		{
+			name: "wsl usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", ".claude", "settings.json"),
+		},
+		{
+			name: "override MEMWALLET_CLAUDE_SETTINGS",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\ignored`, "MEMWALLET_CLAUDE_SETTINGS": `D:\custom\settings.json`},
+			want: `D:\custom\settings.json`,
+		},
+		{
+			name: "sin home cae al fallback sin error",
+			goos: "windows",
+			env:  map[string]string{},
+			// El fallback es os.UserHomeDir(): no podemos forzar su valor,
+			// solo verificamos que no haya error y devuelva algo no vacío.
+			want:   "",
+			hasErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := func(k string) string { return tt.env[k] }
+			got, err := claudeSettingsPathFor(tt.goos, getenv)
+			if (err != nil) != tt.hasErr {
+				t.Fatalf("claudeSettingsPathFor() error = %v, wantErr %v", err, tt.hasErr)
+			}
+			if tt.want == "" {
+				if got == "" {
+					t.Fatal("claudeSettingsPathFor() devolvió vacío, queríamos fallback no vacío")
+				}
+				return
+			}
+			if got != tt.want {
+				t.Errorf("claudeSettingsPathFor(%s) = %q, want %q", tt.goos, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestClaudeSettingsPathReal sanity check: ClaudeSettingsPath() real no
+// falla en la plataforma actual.
+func TestClaudeSettingsPathReal(t *testing.T) {
+	path, err := ClaudeSettingsPath()
+	if err != nil {
+		t.Fatalf("ClaudeSettingsPath() error = %v", err)
+	}
+	if path == "" {
+		t.Fatal("ClaudeSettingsPath() vacío")
+	}
+	t.Logf("ClaudeSettingsPath() en %s = %s", runtime.GOOS, path)
+}
+
 // TestEnsureDataDir verifica la creación de ~/.memwallet (RNF-12).
 func TestEnsureDataDir(t *testing.T) {
 	t.Setenv("MEMWALLET_HOME", filepath.Join(t.TempDir(), "home"))

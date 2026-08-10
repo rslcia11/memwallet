@@ -16,14 +16,18 @@ type Project struct {
 }
 
 // Session es una sesión de agente (RF-4). ended_at NULL = abierta.
+// ExternalID es el id de sesión del transcript de CC (D1): NULL en las
+// sesiones del shim de opencode; lo usan el syncer y el índice UNIQUE
+// parcial idx_sessions_external_id para el dedupe por sessionId.
 type Session struct {
-	ID        int64
-	ProjectID int64
-	SprintID  *int64 // NULL en v0.1 (SCRUM es Fase 2)
-	Agent     string // 'opencode' | 'claude-code'
-	Model     string // id de modelo, p.ej. 'kimi-k3'
-	StartedAt time.Time
-	EndedAt   *time.Time
+	ID         int64
+	ProjectID  int64
+	SprintID   *int64 // NULL en v0.1 (SCRUM es Fase 2)
+	Agent      string // 'opencode' | 'claude-code'
+	Model      string // id de modelo, p.ej. 'kimi-k3'
+	ExternalID *string
+	StartedAt  time.Time
+	EndedAt    *time.Time
 }
 
 // Request es un request de tokens registrado de una sesión (RF-1).
@@ -114,12 +118,14 @@ type MemoryList struct {
 // --- Params de los repos ---------------------------------------------------
 
 // CreateSessionParams es la entrada de SessionRepo.CreateSession (RF-4).
-// RootPath identifica el proyecto (upsert).
+// RootPath identifica el proyecto (upsert). ExternalID nullable: las
+// sesiones del shim no lo tienen; el syncer de CC lo usa (D1).
 type CreateSessionParams struct {
 	ProjectName string
 	RootPath    string
 	Agent       string
 	Model       string
+	ExternalID  *string
 }
 
 // AddRequestParams es la entrada de RequestRepo.AddRequest (RF-1).
