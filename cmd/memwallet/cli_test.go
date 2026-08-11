@@ -3,14 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
@@ -30,6 +36,15 @@ const testTimeout = 2 * time.Second
 // ejercitar las rutas.
 func setupDaemonServerCLI(t *testing.T) (*daemon.Server, *daemon.Client) {
 	t.Helper()
+	srv, c, _ := setupDaemonServerCLIWithDir(t)
+	return srv, c
+}
+
+// setupDaemonServerCLIWithDir es la versión que además devuelve el dir de
+// proyectos del scanner REAL inyectado (T-14): los tests del comando sync
+// escriben transcripts ahí y ejercitan el scan real (SC-1/SC-2).
+func setupDaemonServerCLIWithDir(t *testing.T) (*daemon.Server, *daemon.Client, string) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "cli-test.db"))
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
@@ -42,6 +57,7 @@ func setupDaemonServerCLI(t *testing.T) (*daemon.Server, *daemon.Client) {
 	}
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	projectsDir := filepath.Join(t.TempDir(), "claude", "projects")
 	srv := daemon.New(daemon.Deps{
 		Store:    st,
 		Sessions: store.NewSessionRepo(st.DB()),
@@ -50,6 +66,16 @@ func setupDaemonServerCLI(t *testing.T) (*daemon.Server, *daemon.Client) {
 		Stats:    store.NewStatsRepo(st.DB()),
 		Pricer:   wallet.NewPricer(pricing),
 		Memory:   memSvc,
+		Scanner: claude.NewScanner(claude.ScannerDeps{
+			Syncer: claude.NewSyncer(claude.SyncDeps{
+				Sessions: store.NewSessionRepo(st.DB()),
+				Requests: store.NewRequestRepo(st.DB()),
+				Pricer:   wallet.NewPricer(pricing),
+				Logger:   log.New(io.Discard, "claude/sync: ", 0),
+			}),
+			Logger:      log.New(io.Discard, "claude/scanner: ", 0),
+			ProjectsDir: projectsDir,
+		}),
 	})
 	if err := srv.Start("127.0.0.1:0"); err != nil {
 		t.Fatalf("Start() error = %v", err)
@@ -59,7 +85,7 @@ func setupDaemonServerCLI(t *testing.T) (*daemon.Server, *daemon.Client) {
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	})
-	return srv, daemon.NewClient("http://" + srv.Addr())
+	return srv, daemon.NewClient("http://" + srv.Addr()), projectsDir
 }
 
 // setupDaemonCLI es la versión que solo devuelve el client (los tests que no
@@ -96,6 +122,57 @@ func mustCloseSessionCLI(t *testing.T, c *daemon.Client, sessionID int64, note s
 	if _, err := c.CloseSession(context.Background(), sessionID, note); err != nil {
 		t.Fatalf("CloseSession(%d) error = %v", sessionID, err)
 	}
+}
+
+// --- fixtures de transcripts (sync claude, T-14) ---------------------------
+
+// assistantLineCLI espeja los helpers de internal/claude (paquete de test
+// distinto, no exportados): línea JSONL de turno assistant con timestamp.
+func assistantLineCLI(model, ts string, input, output int, keys ...string) string {
+	reqID, msgID := "", ""
+	if len(keys) > 0 {
+		reqID = keys[0]
+	}
+	if len(keys) > 1 {
+		msgID = keys[1]
+	}
+	return fmt.Sprintf(
+		`{"type":"assistant","requestId":%q,"timestamp":%q,"message":{"id":%q,"model":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":%d}}}`,
+		reqID, ts, msgID, model, input, output)
+}
+
+// initLineCLI construye la línea system/init con cwd + timestamp (D9/D2).
+// El cwd se escapa con json.Marshal (los paths de Windows llevan
+// backslash; string concat produce JSON inválido).
+func initLineCLI(cwd, ts string) string {
+	cwdJSON, _ := json.Marshal(cwd)
+	return fmt.Sprintf(`{"type":"system","subtype":"init","cwd":%s,"timestamp":%q}`, cwdJSON, ts)
+}
+
+// writeTranscript escribe un transcript main en
+// <projectsDir>/<proj>/<sessionID>.jsonl (solo main, G6) con una línea
+// init (cwd + timestamp) y un turno assistant, y devuelve el path. proj es
+// el nombre del subdirectorio (el mangling de CC no es reversible, D9).
+func writeTranscript(t *testing.T, projectsDir, proj, sessionID, cwd, ts string) string {
+	t.Helper()
+	dir := filepath.Join(projectsDir, proj)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", dir, err)
+	}
+	path := filepath.Join(dir, sessionID+".jsonl")
+	lines := []string{
+		initLineCLI(cwd, ts),
+		assistantLineCLI("claude-sonnet-4-5", ts, 1000, 200, "req-"+sessionID, "msg-"+sessionID),
+	}
+	var data []byte
+	for _, l := range lines {
+		data = append(data, l...)
+		data = append(data, '\n')
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile(%s) error = %v", path, err)
+	}
+	return path
 }
 
 // --- renderContextEnvelope (espejo del shim, Q3/ADR-0007) ------------------
@@ -588,4 +665,275 @@ func TestCmdHooksSubcomandoInvalido(t *testing.T) {
 	if code != exitError {
 		t.Errorf("hooks frobnicate code = %d, want %d", code, exitError)
 	}
+}
+
+// --- sync claude (REQ-A, T-14) ----------------------------------------------
+
+// TestCmdSyncClaudeDryRun cubre SC-1: `sync claude --dry-run` lista las
+// sesiones que el sync real sincronizaría SIN persistir nada (el daemon
+// queda con cero sesiones/requests). El client del sync (D3) usa
+// DefaultURL() con timeout de headroom (11 min) — los tests apuntan al
+// daemon de test con MEMWALLET_URL (mismo patrón que cmdHooks).
+func TestCmdSyncClaudeDryRun(t *testing.T) {
+	srv, c, projectsDir := setupDaemonServerCLIWithDir(t)
+	t.Setenv("MEMWALLET_URL", "http://"+srv.Addr())
+	// Transcript pendiente con actividad vieja (48h): el umbral default de
+	// 24h no lo saltea (SC-3). El cwd de la línea init es la raíz del
+	// proyecto (D9).
+	old := time.Now().Add(-48 * time.Hour).Format(time.RFC3339Nano)
+	writeTranscript(t, projectsDir, "proj-abc", "sess-1", `C:\sync\proj`, old)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sync", "claude", "--dry-run"}, &stdout, &stderr, nil)
+	if code != exitOK {
+		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	// La salida lista la sesión candidata (SC-1: "las que el sync real
+	// sincronizaría").
+	if !strings.Contains(stdout.String(), "sess-1") {
+		t.Errorf("stdout = %q, want sess-1 listada", stdout.String())
+	}
+	// Dry-run NO escribe: cero sesiones/requests en el daemon (SC-1).
+	st, err := c.Stats(context.Background(), daemon.StatsQuery{})
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if st.Totals.Requests != 0 || len(st.BySession) != 0 || len(st.ByProject) != 0 {
+		t.Errorf("dry-run persistió datos: %+v", st)
+	}
+}
+
+// TestCmdSyncClaudeReRunIdempotente cubre SC-2: el sync real sincroniza el
+// transcript pendiente y el re-run lo salta por dedupe (external_id) — 0
+// synced, sin duplicar sesión ni requests.
+func TestCmdSyncClaudeReRunIdempotente(t *testing.T) {
+	srv, c, projectsDir := setupDaemonServerCLIWithDir(t)
+	t.Setenv("MEMWALLET_URL", "http://"+srv.Addr())
+	old := time.Now().Add(-48 * time.Hour).Format(time.RFC3339Nano)
+	writeTranscript(t, projectsDir, "proj-abc", "sess-1", `C:\sync\proj`, old)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sync", "claude"}, &stdout, &stderr, nil)
+	if code != exitOK {
+		t.Fatalf("primer sync: code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "sincronizados: 1") {
+		t.Errorf("primer sync stdout = %q, want 1 sincronizado", stdout.String())
+	}
+
+	// Re-run: el dedupe por external_id salta el transcript (SC-2).
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"sync", "claude"}, &stdout, &stderr, nil)
+	if code != exitOK {
+		t.Fatalf("re-run: code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "sincronizados: 0") {
+		t.Errorf("re-run stdout = %q, want 0 sincronizados (dedupe)", stdout.String())
+	}
+	// Sin duplicados: 1 request total (el transcript tiene 1 turno).
+	st, err := c.Stats(context.Background(), daemon.StatsQuery{})
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if st.Totals.Requests != 1 || len(st.BySession) != 1 {
+		t.Errorf("stats tras re-run = %+v, want 1 request/1 sesión (sin duplicar)", st)
+	}
+}
+
+// TestCmdSyncClaudeFlagsInvalidos cubre el parse de flags (T-14): --since
+// no-RFC3339 y --threshold negativo son rechazados por el daemon (400,
+// tabla de errores del design) → exit 1 con mensaje claro.
+func TestCmdSyncClaudeFlagsInvalidos(t *testing.T) {
+	srv, _, projectsDir := setupDaemonServerCLIWithDir(t)
+	t.Setenv("MEMWALLET_URL", "http://"+srv.Addr())
+	old := time.Now().Add(-48 * time.Hour).Format(time.RFC3339Nano)
+	writeTranscript(t, projectsDir, "proj-abc", "sess-1", `C:\sync\proj`, old)
+
+	var stdout, stderr bytes.Buffer
+
+	code := run([]string{"sync", "claude", "--since", "ayer"}, &stdout, &stderr, nil)
+	if code != exitError {
+		t.Errorf("--since inválido: code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr.String(), "since inválido") {
+		t.Errorf("--since inválido stderr = %q, want mensaje RFC3339", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"sync", "claude", "--threshold", "-1"}, &stdout, &stderr, nil)
+	if code != exitError {
+		t.Errorf("--threshold negativo: code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr.String(), "threshold") {
+		t.Errorf("--threshold negativo stderr = %q, want mensaje de threshold", stderr.String())
+	}
+}
+
+// TestCmdSyncSubcomandoInvalido verifica el uso del subcomando sync (T-14):
+// `memwallet sync` sin subcomando → error de uso.
+func TestCmdSyncSubcomandoInvalido(t *testing.T) {
+	code, _, stderr := runCLI(t, nil, "sync")
+	if code != exitError {
+		t.Errorf("code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr, "sync claude") {
+		t.Errorf("stderr = %q, want uso de sync claude", stderr)
+	}
+}
+
+// --- ticker --scan-claude (T-15, REQ-E, D7) ---------------------------------
+
+// scanSpy es el spy del scanRunner del ticker (D7): cuenta las llamadas a
+// Run con un contador atómico (el loop corre en goroutine), captura la
+// última ScanOptions y devuelve un resultado/error fijos. onCall permite
+// hooks (p.ej. cancelar el ctx en la primera llamada para tests
+// determinísticos del log).
+type scanSpy struct {
+	calls  atomic.Int32
+	opts   claude.ScanOptions // última opción vista (leer tras sincronizar)
+	res    claude.ScanResult
+	err    error
+	onCall func(ctx context.Context)
+}
+
+func (s *scanSpy) Run(ctx context.Context, opts claude.ScanOptions) (claude.ScanResult, error) {
+	s.calls.Add(1)
+	s.opts = opts
+	if s.onCall != nil {
+		s.onCall(ctx)
+	}
+	return s.res, s.err
+}
+
+// TestRunScanLoop cubre D7: el loop corre el scanner con el intervalo y se
+// detiene cuando el ctx se cancela (time.Ticker + Stop en ctx.Done()).
+func TestRunScanLoop(t *testing.T) {
+	t.Run("corre con interval 1ms y se detiene al cancelar el ctx", func(t *testing.T) {
+		spy := &scanSpy{}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runScanLoop(ctx, time.Millisecond, spy, log.New(io.Discard, "", 0))
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("runScanLoop no retornó tras cancelar el ctx")
+		}
+		if got := spy.calls.Load(); got == 0 {
+			t.Errorf("calls = %d, want > 0 (interval 1ms)", got)
+		}
+	})
+
+	t.Run("ctx cancelado antes → cero scans", func(t *testing.T) {
+		spy := &scanSpy{}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		runScanLoop(ctx, time.Millisecond, spy, log.New(io.Discard, "", 0))
+		if got := spy.calls.Load(); got != 0 {
+			t.Errorf("calls = %d, want 0 (ctx ya cancelado)", got)
+		}
+	})
+
+	t.Run("pasa el umbral de actividad default", func(t *testing.T) {
+		spy := &scanSpy{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		spy.onCall = func(context.Context) { cancel() }
+		runScanLoop(ctx, time.Millisecond, spy, log.New(io.Discard, "", 0))
+		if got := spy.opts.Threshold; got != defaultScanThreshold {
+			t.Errorf("opts.Threshold = %v, want %v (REQ-E)", got, defaultScanThreshold)
+		}
+	})
+
+	t.Run("loguea el resultado del scan", func(t *testing.T) {
+		var buf bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		spy := &scanSpy{
+			res:    claude.ScanResult{Scanned: 3, Synced: 1, Skipped: 1, Errors: 1},
+			onCall: func(context.Context) { cancel() },
+		}
+		runScanLoop(ctx, time.Millisecond, spy, log.New(&buf, "", 0))
+		if got := buf.String(); !strings.Contains(got, "3 escaneados, 1 sincronizados") {
+			t.Errorf("log = %q, want conteos del resultado", got)
+		}
+	})
+
+	t.Run("loguea el error del scan", func(t *testing.T) {
+		var buf bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		spy := &scanSpy{
+			err:    errors.New("boom"),
+			onCall: func(context.Context) { cancel() },
+		}
+		runScanLoop(ctx, time.Millisecond, spy, log.New(&buf, "", 0))
+		if got := buf.String(); !strings.Contains(got, "scan-claude: boom") {
+			t.Errorf("log = %q, want error logueado", got)
+		}
+	})
+}
+
+// TestStartScanTicker cubre el wiring del ticker en el daemon (T-15, D7):
+// SC-13 — flag off (default) → no se lanza ningún scan automático; SC-14 —
+// flag on → corre con el intervalo configurado.
+func TestStartScanTicker(t *testing.T) {
+	t.Run("SC-13: off default → cero scans", func(t *testing.T) {
+		spy := &scanSpy{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		startScanTicker(ctx, daemonFlags{scanClaude: false}, spy, log.New(io.Discard, "", 0))
+		time.Sleep(20 * time.Millisecond)
+		if got := spy.calls.Load(); got != 0 {
+			t.Errorf("scanClaude off: calls = %d, want 0 (cero scans automáticos)", got)
+		}
+	})
+
+	t.Run("SC-14: on → corre con el intervalo y el ctx lo detiene", func(t *testing.T) {
+		spy := &scanSpy{}
+		ctx, cancel := context.WithCancel(context.Background())
+		startScanTicker(ctx, daemonFlags{scanClaude: true, scanInterval: time.Millisecond}, spy, log.New(io.Discard, "", 0))
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		if got := spy.calls.Load(); got == 0 {
+			t.Errorf("scanClaude on: calls = %d, want > 0", got)
+		}
+	})
+}
+
+// TestParseDaemonFlags cubre el parse de los flags del daemon (T-15): SC-13
+// — --scan-claude OFF por defecto; SC-14 — --scan-claude-interval default
+// 30m y parseable.
+func TestParseDaemonFlags(t *testing.T) {
+	t.Run("defaults: scan-claude off, interval 30m", func(t *testing.T) {
+		f, err := parseDaemonFlags(nil)
+		if err != nil {
+			t.Fatalf("parseDaemonFlags(nil) error = %v", err)
+		}
+		if f.scanClaude {
+			t.Errorf("scanClaude default = true, want false (SC-13)")
+		}
+		if f.scanInterval != 30*time.Minute {
+			t.Errorf("scanInterval default = %v, want 30m (SC-14)", f.scanInterval)
+		}
+	})
+
+	t.Run("--scan-claude on y --scan-claude-interval custom", func(t *testing.T) {
+		f, err := parseDaemonFlags([]string{"--scan-claude", "--scan-claude-interval", "5m"})
+		if err != nil {
+			t.Fatalf("parseDaemonFlags() error = %v", err)
+		}
+		if !f.scanClaude {
+			t.Errorf("scanClaude = false, want true")
+		}
+		if f.scanInterval != 5*time.Minute {
+			t.Errorf("scanInterval = %v, want 5m", f.scanInterval)
+		}
+	})
 }

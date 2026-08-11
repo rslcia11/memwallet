@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,18 +10,19 @@ import (
 	"strconv"
 	"time"
 
+	"memwallet/internal/claude"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
 
-// api.go — los 8 endpoints /v1 (RF-8) y los DTOs del contrato (RNF-4).
-// Los tipos de request/response son EL contrato: el server los decodifica
-// y el Client (client.go) los codifica/decodifica — una sola fuente de
-// verdad para shim y CLI (ADR-0011).
+// api.go — los endpoints /v1 del contrato (RF-8 + adiciones) y los DTOs
+// del contrato (RNF-4). Los tipos de request/response son EL contrato: el
+// server los decodifica y el Client (client.go) los codifica/decodifica —
+// una sola fuente de verdad para shim y CLI (ADR-0011).
 
-// routes registra los 8 endpoints del design §3. El ServeMux con patterns
-// de método es el seam estructural de la API (RNF-4, ADR-0008): agregar
-// un endpoint = Server.Register, nunca tocar estos handlers.
+// routes registra los endpoints del design §3 + adiciones. El ServeMux con
+// patterns de método es el seam estructural de la API (RNF-4, ADR-0008):
+// agregar un endpoint = Server.Register, nunca tocar estos handlers.
 func (s *Server) routes() {
 	m := s.mux
 	m.HandleFunc("GET /v1/health", s.handleHealth)
@@ -32,6 +34,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /v1/memories", s.handleListMemories)
 	m.HandleFunc("GET /v1/stats", s.handleStats)
 	m.HandleFunc("GET /v1/projects/{id}", s.handleProjectByID) // adición B5 (T-22)
+	m.HandleFunc("POST /v1/sync/claude", s.handleSyncClaude)   // REQ-C (T-10)
 }
 
 // --- DTOs del contrato (design §3, addendum Q1) ----------------------------
@@ -177,6 +180,40 @@ type StatsResponse struct {
 	CacheHitRate float64       `json:"cache_hit_rate"`
 	BySession    []SessionStat `json:"by_session"`
 	ByProject    []ProjectStat `json:"by_project"`
+}
+
+// --- DTOs de POST /v1/sync/claude (REQ-C, T-10) ----------------------------
+
+// scanTimeout es el presupuesto del handler de sync (D3): un scan puede
+// tardar minutos; pasado el budget el daemon responde 500 (el CLI del
+// comando sync usa un cliente con 11 min de headroom, syncClaudeClientTimeout
+// en cmd/). Desvío del design (que lista scanTimeout en cmd/): el handler
+// vive en el daemon y cmd/ no puede exportarle constantes (dirección de
+// imports), así que el budget vive acá, con el mismo valor 10 min.
+const scanTimeout = 10 * time.Minute
+
+// SyncClaudeRequest es el body de POST /v1/sync/claude (REQ-C): filtros
+// del scan de transcripts. Since RFC3339 ("" = sin filtro, SC-7);
+// ThresholdHours 0 → default 24h del scanner (SC-3); Force ignora el
+// umbral manteniendo el dedupe (SC-4); DryRun solo contabiliza (SC-1);
+// Project filtra por prefijo del cwd derivado (SC-6, D9).
+type SyncClaudeRequest struct {
+	DryRun         bool   `json:"dry_run"`
+	Project        string `json:"project"`
+	Since          string `json:"since"`
+	Force          bool   `json:"force"`
+	ThresholdHours int    `json:"threshold_hours"`
+}
+
+// SyncClaudeResponse es la response 200 de POST /v1/sync/claude (SC-10):
+// conteos del scan + session_ids de las sincronizadas (o candidatas en
+// dry-run). Sessions se normaliza a [] (nunca null, proyección estable).
+type SyncClaudeResponse struct {
+	Scanned  int      `json:"scanned"`
+	Synced   int      `json:"synced"`
+	Skipped  int      `json:"skipped"`
+	Errors   int      `json:"errors"`
+	Sessions []string `json:"sessions"`
 }
 
 // --- envelope de GET /v1/context (addendum Q1, RF-6) -----------------------
@@ -627,6 +664,66 @@ func (s *Server) handleProjectByID(w http.ResponseWriter, r *http.Request) {
 		Name:      project.Name,
 		RootPath:  project.RootPath,
 		CreatedAt: project.CreatedAt,
+	})
+}
+
+// handleSyncClaude responde POST /v1/sync/claude (REQ-C, T-10): traduce el
+// request del contrato a claude.ScanOptions y corre el scanner inyectado
+// (seam ADR-0008). El endpoint es del CONTRATO y se registra SIEMPRE (D6,
+// sin flag — el flag es solo para el ticker del lote 2). 400 si since no
+// es RFC3339 o threshold_hours es negativo (tabla de errores del design);
+// 500 si el scan falla o excede el presupuesto scanTimeout (D3).
+func (s *Server) handleSyncClaude(w http.ResponseWriter, r *http.Request) {
+	var req SyncClaudeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	var since time.Time
+	if req.Since != "" {
+		t, err := time.Parse(time.RFC3339, req.Since)
+		if err != nil {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "since inválido (RFC3339): %q", req.Since)
+			return
+		}
+		since = t
+	}
+	if req.ThresholdHours < 0 {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "threshold_hours no puede ser negativo")
+		return
+	}
+
+	// Budget del scan (D3): el handler bloquea lo que tarda el scan; el
+	// WithTimeout cancela el contexto pasado al scanner (que a su vez lo
+	// propaga al syncer) y corta el request si se excede.
+	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
+	defer cancel()
+	res, err := s.deps.Scanner.Run(ctx, claude.ScanOptions{
+		Project:   req.Project,
+		Since:     since,
+		Force:     req.Force,
+		Threshold: time.Duration(req.ThresholdHours) * time.Hour,
+		DryRun:    req.DryRun,
+	})
+	if ctx.Err() != nil {
+		// Presupuesto agotado (deadline del WithTimeout).
+		writeErrorf(w, http.StatusInternalServerError, "internal", "scan: excedió el presupuesto (10 min)")
+		return
+	}
+	if err != nil {
+		writeErrorf(w, http.StatusInternalServerError, "internal", "scan: %v", err)
+		return
+	}
+	sessions := res.Sessions
+	if sessions == nil {
+		sessions = []string{} // "sessions": [] en vez de null (proyección estable)
+	}
+	writeJSON(w, http.StatusOK, SyncClaudeResponse{
+		Scanned:  res.Scanned,
+		Synced:   res.Synced,
+		Skipped:  res.Skipped,
+		Errors:   res.Errors,
+		Sessions: sessions,
 	})
 }
 

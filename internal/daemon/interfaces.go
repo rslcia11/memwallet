@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 
+	"memwallet/internal/claude"
 	"memwallet/internal/store"
 )
 
@@ -22,6 +23,9 @@ import (
 //     real): el endpoint de requests necesita el modelo de la sesión y
 //     los endpoints de context/memories resuelven el proyecto sin crear
 //     sesión.
+//   - ClaudeScanner (T-9, D6) es el seam del backfill: el daemon importa
+//     claude (precedente: wallet.Pricer), el scanner concreto lo compone
+//     la root (cmd/ y helpers de test), NUNCA el daemon.
 
 // SessionRepo son las operaciones de sesiones que consume el daemon
 // (RF-4, RF-5). Las implementa *store.SessionRepo.
@@ -61,4 +65,13 @@ type Store interface {
 	Migrate() error
 	Ping() error
 	Close() error
+}
+
+// ClaudeScanner es el seam del backfill manual de transcripts de Claude
+// Code (T-9, D6, ADR-0008): la implementa *claude.Scanner (composición
+// root en cmd/ y en los helpers de test). El daemon solo la consume en
+// POST /v1/sync/claude (REQ-C); NUNCA toca el filesystem ni el dominio
+// claude directamente (mismo patrón que wallet.Pricer).
+type ClaudeScanner interface {
+	Run(ctx context.Context, opts claude.ScanOptions) (claude.ScanResult, error)
 }

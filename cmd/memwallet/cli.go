@@ -44,11 +44,28 @@ const (
 	exitUsage = 2
 )
 
+// syncClaudeClientTimeout es el timeout del client del comando `sync claude`
+// (D3): headroom de 1 min sobre el budget del handler (scanTimeout = 10
+// min) — el backstop default de 10s de NewClient cortaría un scan legítimo
+// que tarda minutos.
+const syncClaudeClientTimeout = 11 * time.Minute
+
+// defaultScanInterval es el intervalo del escaneo periódico del daemon
+// (REQ-E, SC-14): default del flag --scan-claude-interval.
+const defaultScanInterval = 30 * time.Minute
+
+// defaultScanThreshold es el umbral de actividad que el ticker pasa al
+// scanner (G2, D7): espejo de la const no exportada de internal/claude
+// (cmd/ no accede a constantes de dominio). Mantener en sync con
+// internal/claude/scanner.go.
+const defaultScanThreshold = 24 * time.Hour
+
 // usage es la ayuda del CLI (flag.Usage).
 const usage = `memwallet — contabilidad de tokens + memoria persistente (v0.1)
 
 Uso:
-  memwallet daemon [--hooks-claude]            arranca el daemon HTTP loopback /v1
+  memwallet daemon [--hooks-claude] [--scan-claude] [--scan-claude-interval <dur>]
+                                               arranca el daemon HTTP loopback /v1
   memwallet health                             estado del daemon (status/version/db)
   memwallet stats [--project <id>] [--from RFC3339] [--to RFC3339]
                                                costo por sesión/proyecto + % cache (RF-11)
@@ -58,6 +75,8 @@ Uso:
                                                lista memorias (RF-12)
   memwallet connect opencode                   instala el shim en los plugins de opencode (RF-9)
   memwallet hooks install|uninstall            instala/revierte el hook SessionEnd de Claude Code (RF-14)
+  memwallet sync claude [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
+                                               escanea ~/.claude/projects/*/ y sincroniza transcripts (REQ-A)
   memwallet help                               esta ayuda
 
 Env:
@@ -75,9 +94,20 @@ func newClientDefault() *daemon.Client {
 	return daemon.NewClient(daemon.DefaultURL())
 }
 
+// syncClaudeClient construye el client del comando `sync claude` (D3): el
+// MISMO base URL del daemon (env MEMWALLET_URL, default loopback — patrón
+// cmdHooks) pero con el timeout de headroom (11 min) en vez del backstop de
+// 10s de NewClient: un scan de transcripts puede tardar minutos y el budget
+// del handler es 10 min. Los tests lo ejercitan apuntando la env al daemon
+// de test (MEMWALLET_URL) y pasando run(..., nil) para que gane este factory.
+func syncClaudeClient() *daemon.Client {
+	return daemon.NewClientWithTimeout(daemon.DefaultURL(), syncClaudeClientTimeout)
+}
+
 // run despacha los subcomandos y devuelve el exit code. Es el punto de
 // entrada testable del CLI: recibe args, streams y un factory de client.
 func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Client) int {
+	injected := newClient != nil // el test inyectó su factory (daemon de test)
 	if newClient == nil {
 		newClient = newClientDefault
 	}
@@ -105,6 +135,16 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		err = cmdConnect(args[1:], stdout)
 	case "hooks":
 		err = cmdHooks(args[1:], stdout)
+	case "sync":
+		// D3: el client del sync lleva timeout con headroom (11 min sobre
+		// el budget de 10 min del handler); el default de 10s de NewClient
+		// cortaría un scan legítimo. El factory inyectado (tests) gana
+		// sobre syncClaudeClient (que apunta a DefaultURL()/MEMWALLET_URL).
+		factory := newClient
+		if !injected {
+			factory = syncClaudeClient
+		}
+		err = cmdSyncClaude(ctx, args[1:], factory, stdout)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -128,13 +168,12 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 // Service con el redactor real (ADR-0006). Bind loopback (ADR-0001, RNF-7).
 // Las rutas /v1/hooks/claude/* se registran SOLO con el flag --hooks-claude
 // o la env MEMWALLET_HOOKS_CLAUDE=1 (design §8, ADR-0010; off por defecto).
+// Con --scan-claude (off default, REQ-E) lanza el escaneo periódico de
+// transcripts de CC con el MISMO scanner inyectado en Deps (D7, G5).
 // Corre hasta SIGINT/SIGTERM.
 func runDaemon(args []string, stderr io.Writer) int {
-	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	hooksClaude := fs.Bool("hooks-claude", false,
-		"registrar las rutas /v1/hooks/claude/* (hooks Claude Code, ADR-0010)")
-	if err := fs.Parse(args); err != nil {
+	f, err := parseDaemonFlags(args)
+	if err != nil {
 		fmt.Fprintf(stderr, "memwallet: daemon: %v\n", err)
 		return exitUsage
 	}
@@ -166,6 +205,17 @@ func runDaemon(args []string, stderr io.Writer) int {
 
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	// Composición root única (D1): el MISMO syncer alimenta los hooks y el
+	// scanner de backfill (REQ-A); el scanner con ProjectsDir "" resuelve
+	// el dir real vía paths.ClaudeProjectsPath() (ADR-0012).
+	logger := log.New(stderr, "memwallet: ", log.LstdFlags)
+	syncer := claude.NewSyncer(claude.SyncDeps{
+		Sessions: store.NewSessionRepo(st.DB()),
+		Requests: store.NewRequestRepo(st.DB()),
+		Pricer:   wallet.NewPricer(pricing),
+		Logger:   logger,
+	})
+	scanner := claude.NewScanner(claude.ScannerDeps{Syncer: syncer, Logger: logger})
 	srv := daemon.New(daemon.Deps{
 		Store:    st,
 		Sessions: store.NewSessionRepo(st.DB()),
@@ -174,19 +224,17 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Stats:    store.NewStatsRepo(st.DB()),
 		Pricer:   wallet.NewPricer(pricing),
 		Memory:   memSvc,
+		Scanner:  scanner,
 	})
-	registerClaudeHooks(srv, hooksClaudeEnabled(*hooksClaude),
-		log.New(stderr, "memwallet: ", log.LstdFlags),
-		claude.NewSyncer(claude.SyncDeps{
-			Sessions: store.NewSessionRepo(st.DB()),
-			Requests: store.NewRequestRepo(st.DB()),
-			Pricer:   wallet.NewPricer(pricing),
-			Logger:   log.New(stderr, "memwallet: ", log.LstdFlags),
-		}))
+	registerClaudeHooks(srv, hooksClaudeEnabled(f.hooksClaude), logger, syncer)
 	if err := srv.Start(daemon.DefaultAddr); err != nil {
 		fmt.Fprintf(stderr, "memwallet: daemon: %v\n", err)
 		return exitError
 	}
+	// D7 (T-15): el ticker corre el MISMO scanner inyectado en Deps.Scanner
+	// (G5 — el paquete daemon queda HTTP puro). Off default → no-op (SC-13);
+	// el ctx de signal.NotifyContext lo detiene junto al daemon (SC-14).
+	startScanTicker(ctx, f, scanner, logger)
 	fmt.Fprintf(stderr, "memwallet: daemon en http://%s (db %s, v0.1.0)\n", srv.Addr(), dbPath)
 
 	<-ctx.Done()
@@ -199,6 +247,76 @@ func runDaemon(args []string, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stderr, "memwallet: daemon detenido")
 	return exitOK
+}
+
+// daemonFlags son los flags del subcomando daemon (T-15). scanClaude OFF
+// por defecto (SC-13); scanInterval = 30m default (SC-14).
+type daemonFlags struct {
+	hooksClaude  bool
+	scanClaude   bool
+	scanInterval time.Duration
+}
+
+// parseDaemonFlags registra y parsea los flags de `memwallet daemon`.
+// Extraído como función para testear los defaults (SC-13: --scan-claude
+// off) y el parse de la duración del intervalo (SC-14) sin levantar el
+// daemon real.
+func parseDaemonFlags(args []string) (daemonFlags, error) {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var f daemonFlags
+	fs.BoolVar(&f.hooksClaude, "hooks-claude", false,
+		"registrar las rutas /v1/hooks/claude/* (hooks Claude Code, ADR-0010)")
+	fs.BoolVar(&f.scanClaude, "scan-claude", false,
+		"ejecutar el scanner de transcripts de Claude Code periódicamente (REQ-E, off default)")
+	fs.DurationVar(&f.scanInterval, "scan-claude-interval", defaultScanInterval,
+		"intervalo del escaneo periódico (default 30m)")
+	if err := fs.Parse(args); err != nil {
+		return daemonFlags{}, err
+	}
+	return f, nil
+}
+
+// scanRunner es la interfaz local del ticker (D7): la implementan
+// *claude.Scanner (composición root en runDaemon) y los spies de los tests.
+// Definida en el lado consumidor (cmd/), SOLID — el paquete daemon nunca la
+// ve (G5: daemon queda HTTP puro).
+type scanRunner interface {
+	Run(ctx context.Context, opts claude.ScanOptions) (claude.ScanResult, error)
+}
+
+// runScanLoop ejecuta el scanner periódicamente (REQ-E, D7): time.Ticker
+// con Stop en ctx.Done() (patrón canónico). Los tests lo corren con
+// interval 1ms y un spy; el daemon lo lanza vía startScanTicker con el
+// MISMO scanner inyectado en Deps (G5).
+func runScanLoop(ctx context.Context, interval time.Duration, scanner scanRunner, logger *log.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			res, err := scanner.Run(ctx, claude.ScanOptions{Threshold: defaultScanThreshold})
+			if err != nil {
+				logger.Printf("scan-claude: %v", err)
+			} else {
+				logger.Printf("scan-claude: %d escaneados, %d sincronizados, %d salteados, %d errores",
+					res.Scanned, res.Synced, res.Skipped, res.Errors)
+			}
+		}
+	}
+}
+
+// startScanTicker lanza el escaneo periódico del daemon (T-15, D7): no-op
+// si --scan-claude está off (SC-13 — cero scans automáticos). On → goroutine
+// con runScanLoop sobre el MISMO scanner de la composición root (D1); el
+// ctx de signal.NotifyContext (SIGINT/SIGTERM) lo detiene junto al daemon.
+func startScanTicker(ctx context.Context, f daemonFlags, scanner scanRunner, logger *log.Logger) {
+	if !f.scanClaude {
+		return
+	}
+	go runScanLoop(ctx, f.scanInterval, scanner, logger)
 }
 
 // hooksClaudeEnabled resuelve la activación de los hooks de Claude Code
@@ -511,6 +629,61 @@ func cmdHooks(args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "no había hook de memwallet en %s (nada que remover)\n", res.Path)
 		}
 		return nil
+	}
+	return nil
+}
+
+// --- sync claude (REQ-A, T-14) ----------------------------------------------
+
+// cmdSyncClaude implementa `memwallet sync claude` (REQ-A): el escaneo manual
+// de los transcripts de Claude Code en ~/.claude/projects/*/ — la red de
+// seguridad de la contabilidad cuando el hook SessionEnd no alcanza (bugs CC
+// #30217/#20612/#14760). Habla SOLO con el daemon vía Client.SyncClaude
+// (SC-11, ADR-0011): los filtros del scan viajan en el body del contrato y la
+// validación semántica la hace el daemon (400 → *APIError con el detalle,
+// tabla de errores del design). Flags (design §Config/habilitación):
+//
+//	--dry-run             lista las sesiones a sincronizar SIN escribir (SC-1)
+//	--project <path>      filtra por prefijo del cwd derivado (D9)
+//	--since RFC3339       solo transcripts con actividad posterior
+//	--force               ignora el umbral de actividad (mantiene el dedupe)
+//	--threshold <horas>   umbral de actividad (default 24h, G2)
+//
+// newClient es el factory inyectable (los tests apuntan a su daemon con nil
+// → gana syncClaudeClient, D3: timeout de headroom sobre el budget del
+// handler).
+func cmdSyncClaude(ctx context.Context, args []string, newClient func() *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 || args[0] != "claude" {
+		return errors.New("sync: uso: memwallet sync claude [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]")
+	}
+	fs := flag.NewFlagSet("sync claude", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dryRun := fs.Bool("dry-run", false, "listar las sesiones a sincronizar sin escribir (SC-1)")
+	project := fs.String("project", "", "filtrar por prefijo del cwd derivado (D9)")
+	sinceRaw := fs.String("since", "", "solo transcripts con actividad posterior a RFC3339")
+	force := fs.Bool("force", false, "ignorar el umbral de actividad (mantiene el dedupe)")
+	thresholdHours := fs.Int("threshold", 0, "umbral de actividad en horas (default 24h, G2)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("sync claude: %w", err)
+	}
+
+	// El daemon valida since (RFC3339) y threshold (>= 0) → 400; el detalle
+	// del *APIError llega al usuario vía el error del comando (exit 1).
+	resp, err := newClient().SyncClaude(ctx, daemon.SyncClaudeRequest{
+		DryRun:         *dryRun,
+		Project:        *project,
+		Since:          *sinceRaw,
+		Force:          *force,
+		ThresholdHours: *thresholdHours,
+	})
+	if err != nil {
+		return fmt.Errorf("sync claude: %w", err)
+	}
+
+	fmt.Fprintf(stdout, "scanned: %d, sincronizados: %d, saltados: %d, errores: %d\n",
+		resp.Scanned, resp.Synced, resp.Skipped, resp.Errors)
+	for _, s := range resp.Sessions {
+		fmt.Fprintf(stdout, "  %s\n", s)
 	}
 	return nil
 }

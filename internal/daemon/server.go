@@ -34,6 +34,8 @@ const DefaultAddr = "127.0.0.1:4141"
 //   - Memory es el *memory.Service ya compuesto (seam #2: el redactor real
 //     se inyecta con memory.RedactorFunc(redact.Redact) en cmd/main.go —
 //     el daemon NO importa redact, solo consume el Service).
+//   - Scanner es el seam #3 (T-9, D6): *claude.Scanner compuesto en la
+//     root (cmd/), consumido solo por POST /v1/sync/claude (REQ-C).
 type Deps struct {
 	Store    Store           // Migrate al arrancar, Ping para health, Close
 	Sessions SessionRepo     // RF-4/RF-5: CreateSession, SessionByID, CloseSession
@@ -42,6 +44,7 @@ type Deps struct {
 	Stats    StatsRepo       // RF-11: Stats
 	Pricer   wallet.Pricer   // RF-2: cálculo de costo + cache_hit
 	Memory   *memory.Service // RF-5/RF-6/RF-12: notas redactadas, reinyección
+	Scanner  ClaudeScanner   // REQ-C (T-9): backfill manual de transcripts
 }
 
 // Server es el daemon HTTP loopback /v1 (RF-7). El router es un
@@ -55,12 +58,14 @@ type Server struct {
 	ln   net.Listener
 }
 
-// New construye el Server con DI explícita y registra los 8 endpoints /v1
-// (RF-8). Panica si alguna dependencia falta (error de composición).
+// New construye el Server con DI explícita y registra los endpoints /v1
+// (RF-8 + adiciones). Panica si alguna dependencia falta (error de
+// composición, fail-fast).
 func New(deps Deps) *Server {
 	if deps.Store == nil || deps.Sessions == nil || deps.Requests == nil ||
-		deps.Projects == nil || deps.Stats == nil || deps.Pricer == nil || deps.Memory == nil {
-		panic("daemon: Deps incompletas — Store/Sessions/Requests/Projects/Stats/Pricer/Memory son requeridos")
+		deps.Projects == nil || deps.Stats == nil || deps.Pricer == nil || deps.Memory == nil ||
+		deps.Scanner == nil {
+		panic("daemon: Deps incompletas — Store/Sessions/Requests/Projects/Stats/Pricer/Memory/Scanner son requeridos")
 	}
 	s := &Server{deps: deps, mux: http.NewServeMux()}
 	s.routes()

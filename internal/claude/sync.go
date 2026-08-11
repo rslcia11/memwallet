@@ -139,6 +139,13 @@ func (s *Syncer) SyncSession(ctx context.Context, p SyncParams) error {
 		return fmt.Errorf("claude/sync: dedupe sesión %s: %w", p.SessionID, err)
 	}
 
+	// G1 (T-5, SC-9): el timestamp real del PRIMER turno es el inicio de la
+	// sesión. len==0 es imposible (DominantModel ya filtró cero turnos).
+	var startedAt time.Time
+	if len(tr.Turns) > 0 {
+		startedAt = tr.Turns[0].Timestamp
+	}
+
 	extID := p.SessionID
 	sess, err := s.sessions.CreateSession(syncCtx, store.CreateSessionParams{
 		ProjectName: filepath.Base(p.Cwd),
@@ -146,7 +153,15 @@ func (s *Syncer) SyncSession(ctx context.Context, p SyncParams) error {
 		Agent:       sessionExternalIDAgent,
 		Model:       model,
 		ExternalID:  &extID,
+		StartedAt:   startedAt,
 	})
+	if errors.Is(err, store.ErrAlreadySynced) {
+		// G4 (T-6, D4): perdimos la carrera contra un proceso concurrente
+		// (hook SessionEnd). El ganador persiste la sesión y sus turnos;
+		// NOSOTROS no agregamos nada (evita el doble conteo).
+		s.logf("sesión %s: ya sincronizada por proceso concurrente (skip)", p.SessionID)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("claude/sync: crear sesión %s: %w", p.SessionID, err)
 	}
@@ -202,6 +217,7 @@ func (s *Syncer) addTurn(ctx context.Context, sessionID string, sessID int64, tu
 
 	if _, err := s.requests.AddRequest(ctx, store.AddRequestParams{
 		SessionID:    sessID,
+		TS:           turn.Timestamp, // G1 (T-5, SC-8): día REAL del turno
 		InputTokens:  int64(u.Input),
 		OutputTokens: int64(u.Output),
 		CachedTokens: int64(u.Cached),

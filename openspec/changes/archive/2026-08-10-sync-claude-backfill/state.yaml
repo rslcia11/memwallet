@@ -1,0 +1,14 @@
+# DAG state — sync-claude-backfill
+# Inicializado 2026-08-10 por el orchestrator (modo openspec).
+id: sync-claude-backfill
+status: archived
+
+phases:
+  exploration: done    # reporte del explorador (skill_resolution: injected)
+  proposal:    done    # proposal.md creado
+  spec:        done    # spec.md creado (6 REQs, 15 escenarios)
+  design:      done    # design.md creado (D1-D9)
+  tasks:       done    # tasks.md creado (T-1..T-16, 2 lotes) + T-15/T-16 completadas
+  apply:       done    # Batch 1 (lote A): T-1..T-14 + Batch 2 (lote D): T-15/T-16
+  verify:      done    # PASS WITH WARNINGS: 15/15 escenarios COMPLIANT, lint 0 issues (ver verify-report.md)
+  archive:     done    # archivado 2026-08-10: spec completo copiado a openspec/specs/claude/spec.md

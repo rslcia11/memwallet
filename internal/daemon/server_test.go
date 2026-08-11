@@ -3,12 +3,15 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
 )
 
@@ -741,6 +744,112 @@ func TestErrorUniforme(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- composición del daemon (seam ADR-0008) ---------------------------------
+
+// TestNewRequiereScanner cubre el seam del backfill (T-9, D6/ADR-0008):
+// Deps.Scanner es REQUERIDO — New panica si nil (error de composición,
+// mismo patrón fail-fast que los otros deps). El endpoint del contrato se
+// registra SIEMPRE (sin flag): un daemon sin scanner no puede arrancar.
+func TestNewRequiereScanner(t *testing.T) {
+	st, cleanup := openTestStore(t)
+	defer cleanup()
+	deps, _ := depsForStore(t, st)
+	// Scanner ausente (zero): la composición está incompleta → New panica.
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("New() con Scanner nil no panicó, want panic de composición (ADR-0008)")
+		}
+	}()
+	daemon.New(deps)
+}
+
+// --- POST /v1/sync/claude (REQ-C, T-10) ------------------------------------
+
+// TestSyncClaude cubre el handler del backfill (REQ-C, T-10): traduce el
+// request del contrato a claude.ScanOptions (stub scanner), mapea el
+// ScanResult a la response con shape congelado (SC-10) y valida los 400s
+// de la tabla de errores del design (since no-RFC3339, threshold negativo).
+func TestSyncClaude(t *testing.T) {
+	t.Run("200 con conteos + sessions y traducción a ScanOptions", func(t *testing.T) {
+		stub := &stubScanner{result: claude.ScanResult{
+			Scanned: 3, Synced: 2, Skipped: 1, Errors: 0,
+			Sessions: []string{"sess-aaa", "sess-bbb"},
+		}}
+		srv, _ := setupDaemonWithScanner(t, stub)
+
+		status, raw := rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+			daemon.SyncClaudeRequest{
+				DryRun: true, Project: `C:\repo\personal`,
+				Since: "2026-07-01T00:00:00Z", Force: true, ThresholdHours: 12,
+			})
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200\nbody: %s", status, raw)
+		}
+		var resp daemon.SyncClaudeResponse
+		strictDecode(t, raw, &resp)
+		if resp.Scanned != 3 || resp.Synced != 2 || resp.Skipped != 1 || resp.Errors != 0 {
+			t.Errorf("resp = %+v, want scanned=3 synced=2 skipped=1 errors=0", resp)
+		}
+		if len(resp.Sessions) != 2 || resp.Sessions[0] != "sess-aaa" || resp.Sessions[1] != "sess-bbb" {
+			t.Errorf("sessions = %v, want [sess-aaa sess-bbb]", resp.Sessions)
+		}
+
+		// El request se tradujo fiel a claude.ScanOptions (D6/D9).
+		if !stub.opts.DryRun || stub.opts.Project != `C:\repo\personal` || !stub.opts.Force {
+			t.Errorf("opts = %+v, want dry_run/project/force", stub.opts)
+		}
+		if want := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC); !stub.opts.Since.Equal(want) {
+			t.Errorf("opts.since = %v, want %v", stub.opts.Since, want)
+		}
+		if stub.opts.Threshold != 12*time.Hour {
+			t.Errorf("opts.threshold = %v, want 12h", stub.opts.Threshold)
+		}
+	})
+
+	t.Run("200 con sessions [] cuando no hay candidatas (nunca null)", func(t *testing.T) {
+		stub := &stubScanner{result: claude.ScanResult{Scanned: 0}}
+		srv, _ := setupDaemonWithScanner(t, stub)
+		status, raw := rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+			daemon.SyncClaudeRequest{})
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200\nbody: %s", status, raw)
+		}
+		if !strings.Contains(string(raw), `"sessions":[]`) {
+			t.Errorf("body = %s, want \"sessions\":[] (proyección estable)", raw)
+		}
+	})
+
+	t.Run("400 since inválido (RFC3339)", func(t *testing.T) {
+		srv, _ := setupDaemonWithScanner(t, &stubScanner{})
+		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+			daemon.SyncClaudeRequest{Since: "no-es-fecha"})
+		if env.Error.Code != "bad_request" {
+			t.Errorf("code = %q, want bad_request", env.Error.Code)
+		}
+	})
+
+	t.Run("400 threshold_hours negativo", func(t *testing.T) {
+		srv, _ := setupDaemonWithScanner(t, &stubScanner{})
+		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+			daemon.SyncClaudeRequest{ThresholdHours: -3})
+		if env.Error.Code != "bad_request" {
+			t.Errorf("code = %q, want bad_request", env.Error.Code)
+		}
+	})
+
+	t.Run("500 cuando el scan falla", func(t *testing.T) {
+		srv, _ := setupDaemonWithScanner(t, &stubScanner{err: errors.New("transcript corrupto")})
+		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+			daemon.SyncClaudeRequest{})
+		if env.Error.Code != "internal" {
+			t.Errorf("code = %q, want internal", env.Error.Code)
+		}
+		if !strings.Contains(env.Error.Message, "scan:") {
+			t.Errorf("message = %q, want mención del scan", env.Error.Message)
+		}
+	})
 }
 
 // --- helpers ---------------------------------------------------------------

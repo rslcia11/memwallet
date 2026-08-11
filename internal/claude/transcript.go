@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // transcript.go — parser de transcripts de Claude Code (REQ-14.1). Puro
@@ -35,9 +36,12 @@ var ErrTranscriptTooLarge = errors.New("claude: transcript supera el límite de 
 
 // Turn es un turno assistant contabilizable: usage CRUDO del transcript
 // (la normalización anthropic la hace el syncer, wallet.NormalizerFor).
+// Timestamp es el timestamp REAL del evento (G1, T-4): parse RFC3339Nano
+// de la línea; zero si no viene o es inválido (aditivo, retrocompatible).
 type Turn struct {
 	RequestID                string
 	Model                    string
+	Timestamp                time.Time
 	InputTokens              int
 	OutputTokens             int
 	CacheReadInputTokens     int
@@ -45,9 +49,12 @@ type Turn struct {
 }
 
 // Transcript es el resultado del parseo (main + subagentes): turnos en
-// orden de aparición, frecuencia de modelos y líneas descartadas.
+// orden de aparición, frecuencia de modelos y líneas descartadas. Cwd es
+// la raíz del proyecto según la línea `subtype:"init"` (D9, T-4); no
+// aplica el filtro memory/ (esa responsabilidad es del probe, D2).
 type Transcript struct {
 	SessionID string
+	Cwd       string
 	Turns     []Turn
 	ModelFreq map[string]int
 	Skipped   int // corruptas + duplicadas + <synthetic>
@@ -123,9 +130,14 @@ func parseFile(path string, maxLines int, st *parseState) error {
 }
 
 // transcriptLine es la estructura mínima de un evento JSONL de CC.
+// Timestamp/Cwd son aditivos (T-4): el primero alimenta Turn.Timestamp,
+// el segundo la raíz del proyecto desde la línea init (D9).
 type transcriptLine struct {
 	Type      string            `json:"type"`
+	Subtype   string            `json:"subtype"`
 	RequestID string            `json:"requestId"`
+	Timestamp string            `json:"timestamp"`
+	Cwd       string            `json:"cwd"`
 	Message   transcriptMessage `json:"message"`
 }
 
@@ -142,6 +154,16 @@ type transcriptUsage struct {
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 }
 
+// parseTurnTimestamp parsea el timestamp RFC3339Nano del evento; inválido
+// o ausente → zero (G1, aditivo: los fixtures viejos no lo tienen).
+func parseTurnTimestamp(s string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // parseLine procesa UNA línea: filtra, deduplica y acumula (REQ-14.1).
 // Las líneas que no generan turno (no-assistant, sin usage) se ignoran;
 // corruptas/duplicadas/<synthetic> cuentan en Skipped.
@@ -150,6 +172,11 @@ func (st *parseState) parseLine(b []byte) {
 	if err := json.Unmarshal(b, &line); err != nil {
 		st.tr.Skipped++ // corrupta → skip (REQ-14.1)
 		return
+	}
+	// El cwd del proyecto se toma de la línea de init (D9): el primer
+	// `subtype:"init"` con cwd no vacío gana.
+	if line.Type == "system" && line.Subtype == "init" && st.tr.Cwd == "" && line.Cwd != "" {
+		st.tr.Cwd = line.Cwd
 	}
 	if line.Type != "assistant" || line.Message.Usage == nil {
 		return // sin usage no genera turno
@@ -177,6 +204,7 @@ func (st *parseState) parseLine(b []byte) {
 	st.tr.Turns = append(st.tr.Turns, Turn{
 		RequestID:                key,
 		Model:                    line.Message.Model,
+		Timestamp:                parseTurnTimestamp(line.Timestamp),
 		InputTokens:              u.InputTokens,
 		OutputTokens:             u.OutputTokens,
 		CacheReadInputTokens:     u.CacheReadInputTokens,

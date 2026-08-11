@@ -6,6 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	// ADR-0002: driver SQLite puro Go. Error implementa Code() (código
+	// extendido de SQLite); se usa en isUniqueConstraint (guarda-races G4,
+	// D4). El alias sqlite3 es el patrón del design.
+	sqlite3 "modernc.org/sqlite"
+	// lib expone las constantes de result codes (2067 = UNIQUE constraint).
+	lib "modernc.org/sqlite/lib"
 )
 
 // SessionRepo son los repos concretos de sesiones (RF-4, RF-5). Las
@@ -24,10 +31,18 @@ func NewSessionRepo(db *sql.DB) *SessionRepo {
 
 // CreateSession registra una sesión (RF-4) con upsert del proyecto por
 // root_path: mismo root → mismo proyecto (name actualizado al último valor),
-// sesión nueva.
+// sesión nueva. started_at = p.StartedAt si no es zero, si no time.Now()
+// (G1: el syncer de CC pasa el timestamp real del primer turno, T-2).
+// Ante un UNIQUE constraint en external_id (guarda-races G4, D4), si la
+// sesión existe por re-consulta → ErrAlreadySynced (el que perdió la
+// carrera no agrega turnos).
 func (r *SessionRepo) CreateSession(ctx context.Context, p CreateSessionParams) (Session, error) {
 	if p.ProjectName == "" || p.RootPath == "" || p.Agent == "" || p.Model == "" {
 		return Session{}, fmt.Errorf("%w: project_name/root_path/agent/model son requeridos", ErrInvalid)
+	}
+	started := p.StartedAt.UTC()
+	if p.StartedAt.IsZero() {
+		started = time.Now().UTC()
 	}
 	now := time.Now().UTC()
 
@@ -45,14 +60,27 @@ func (r *SessionRepo) CreateSession(ctx context.Context, p CreateSessionParams) 
 	sess.Agent = p.Agent
 	sess.Model = p.Model
 	sess.ExternalID = p.ExternalID
-	sess.StartedAt = now
+	sess.StartedAt = started
 	err = r.db.QueryRowContext(ctx, `
 		INSERT INTO sessions (project_id, agent, model, external_id, started_at) VALUES (?, ?, ?, ?, ?)
-		RETURNING id`, projectID, p.Agent, p.Model, p.ExternalID, encodeTime(now)).Scan(&sess.ID)
+		RETURNING id`, projectID, p.Agent, p.Model, p.ExternalID, encodeTime(started)).Scan(&sess.ID)
 	if err != nil {
+		if isUniqueConstraint(err) && p.ExternalID != nil {
+			if _, err2 := r.SessionByExternalID(ctx, *p.ExternalID); err2 == nil {
+				return Session{}, fmt.Errorf("%w: external_id %q", ErrAlreadySynced, *p.ExternalID)
+			}
+		}
 		return Session{}, fmt.Errorf("store: insert sesión: %w", err)
 	}
 	return sess, nil
+}
+
+// isUniqueConstraint detecta el UNIQUE constraint failure del driver
+// modernc.org/sqlite (v1.54.0): *Error con Code() = código extendido;
+// UNIQUE constraint = lib.SQLITE_CONSTRAINT_UNIQUE (2067). Patrón D4.
+func isUniqueConstraint(err error) bool {
+	var se *sqlite3.Error
+	return errors.As(err, &se) && se.Code() == lib.SQLITE_CONSTRAINT_UNIQUE
 }
 
 // sessionSelect es la proyección canónica de la tabla sessions (incluye

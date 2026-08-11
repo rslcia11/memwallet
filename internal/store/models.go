@@ -119,13 +119,16 @@ type MemoryList struct {
 
 // CreateSessionParams es la entrada de SessionRepo.CreateSession (RF-4).
 // RootPath identifica el proyecto (upsert). ExternalID nullable: las
-// sesiones del shim no lo tienen; el syncer de CC lo usa (D1).
+// sesiones del shim no lo tienen; el syncer de CC lo usa (D1). StartedAt es
+// el timestamp real del primer turno del transcript (G1, T-2): zero →
+// time.Now().UTC() al insertar.
 type CreateSessionParams struct {
 	ProjectName string
 	RootPath    string
 	Agent       string
 	Model       string
 	ExternalID  *string
+	StartedAt   time.Time
 }
 
 // AddRequestParams es la entrada de RequestRepo.AddRequest (RF-1).

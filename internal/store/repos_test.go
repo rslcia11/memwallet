@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -50,6 +51,20 @@ func mustMemory(t *testing.T, repo *MemoryRepo, p SaveMemoryParams) Memory {
 func almostEqual(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func i64p(v int64) *int64 { return &v }
+
+// TestErrAlreadySyncedSentinel verifica que ErrAlreadySynced existe y que
+// errors.Is lo detecta a través de un wrapper (T-1, guarda-races G4): el
+// syncer de CC lo usa para detectar un external_id duplicado insertado por
+// un proceso concurrente.
+func TestErrAlreadySyncedSentinel(t *testing.T) {
+	err := fmt.Errorf("wrap: %w", ErrAlreadySynced)
+	if !errors.Is(err, ErrAlreadySynced) {
+		t.Errorf("errors.Is(%v, ErrAlreadySynced) = false, want true", err)
+	}
+	if errors.Is(err, ErrInvalid) {
+		t.Errorf("errors.Is(%v, ErrInvalid) = true, want false (sentinel distinto)", err)
+	}
+}
 
 // TestTimeRoundTrip verifica el formato canónico de timestamps
 // (design §2: RFC3339Nano UTC, TEXT).
@@ -192,13 +207,13 @@ func TestSessionByExternalID(t *testing.T) {
 		}
 	})
 
-	t.Run("external_id duplicado da error (UNIQUE parcial, D1)", func(t *testing.T) {
+	t.Run("external_id duplicado da ErrAlreadySynced (guarda-races G4, D4)", func(t *testing.T) {
 		_, err := repo.CreateSession(context.Background(), CreateSessionParams{
 			ProjectName: "personal", RootPath: `C:\projects\personal`,
 			Agent: "claude-code", Model: "claude-opus-4-8", ExternalID: &ext,
 		})
-		if err == nil {
-			t.Error("CreateSession con external_id duplicado = nil error, want UNIQUE constraint failure")
+		if !errors.Is(err, ErrAlreadySynced) {
+			t.Errorf("error = %v, want ErrAlreadySynced (re-consulta OK → sentinel)", err)
 		}
 	})
 
@@ -218,6 +233,51 @@ func TestSessionByExternalID(t *testing.T) {
 			t.Errorf("SessionByID external_id = %v, want nil", got.ExternalID)
 		}
 	})
+}
+
+// TestCreateSessionStartedAt cubre el timestamp real de inicio (G1, T-2):
+// StartedAt explícito persiste el valor exacto; zero → time.Now().
+func TestCreateSessionStartedAt(t *testing.T) {
+	s := setupStore(t)
+	repo := NewSessionRepo(s.DB())
+
+	expl := time.Date(2026, 8, 5, 21, 0, 0, 123456789, time.UTC)
+
+	tests := []struct {
+		name      string
+		startedAt time.Time
+		explicit  bool // true → debe persistir el valor exacto de expl
+	}{
+		{name: "StartedAt explícito persiste", startedAt: expl, explicit: true},
+		{name: "StartedAt zero → Now", startedAt: time.Time{}, explicit: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ext := "started-" + tt.name
+			sess := mustSession(t, repo, CreateSessionParams{
+				ProjectName: "personal", RootPath: `C:\projects\personal`,
+				Agent: "claude-code", Model: "claude-opus-4-8",
+				ExternalID: &ext, StartedAt: tt.startedAt,
+			})
+			got, err := repo.SessionByID(context.Background(), sess.ID)
+			if err != nil {
+				t.Fatalf("SessionByID() error = %v", err)
+			}
+			if tt.explicit {
+				if !got.StartedAt.Equal(expl) {
+					t.Errorf("started_at = %v, want %v", got.StartedAt, expl)
+				}
+				return
+			}
+			// zero → Now: debe ser reciente y distinto del epoch.
+			if got.StartedAt.IsZero() {
+				t.Fatal("started_at zero, want Now")
+			}
+			if d := time.Since(got.StartedAt); d < -time.Minute || d > time.Minute {
+				t.Errorf("started_at = %v, want cercano a now (Δ=%v)", got.StartedAt, d)
+			}
+		})
+	}
 }
 
 // TestCloseSession cubre RF-5: cierre con nota de contexto (fact/session/shim)

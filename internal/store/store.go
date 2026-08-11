@@ -23,12 +23,15 @@ const driverName = "sqlite"
 
 // Errores centinela del store. El daemon (T-15+) los mapea a códigos HTTP:
 // ErrNotFound → 404, ErrAlreadyClosed → 409, ErrInvalid → 422,
-// ErrNoContext → 404 no_context.
+// ErrNoContext → 404 no_context. ErrAlreadySynced (guarda-races G4) lo usa
+// el syncer de CC para detectar un external_id duplicado insertado por un
+// proceso concurrente (T-2).
 var (
 	ErrNotFound      = errors.New("store: no encontrado")
 	ErrAlreadyClosed = errors.New("store: sesión ya cerrada")
 	ErrNoContext     = errors.New("store: sin nota de contexto previa")
 	ErrInvalid       = errors.New("store: dato inválido")
+	ErrAlreadySynced = errors.New("store: sesión ya sincronizada (external_id duplicado)")
 )
 
 // Store envuelve la conexión a la base SQLite global.

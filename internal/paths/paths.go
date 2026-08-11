@@ -21,6 +21,10 @@ const envHomeOverride = "MEMWALLET_HOME"
 // (tests, instalaciones custom). ADR-0012, mismo patrón que MEMWALLET_HOME.
 const envClaudeSettingsOverride = "MEMWALLET_CLAUDE_SETTINGS"
 
+// envClaudeProjectsOverride anula la ruta de ~/.claude/projects (tests,
+// fixtures del scanner). ADR-0012, mismo patrón que los anteriores.
+const envClaudeProjectsOverride = "MEMWALLET_CLAUDE_PROJECTS"
+
 // DataDir devuelve la ruta absoluta del directorio de datos (~/.memwallet),
 // resolviendo el home según la plataforma (ADR-0012):
 //   - Windows: %USERPROFILE%
@@ -85,6 +89,27 @@ func claudeSettingsPathFor(goos string, getenv func(string) string) (string, err
 		return "", err
 	}
 	return filepath.Join(home, ".claude", "settings.json"), nil
+}
+
+// ClaudeProjectsPath devuelve la ruta de los transcripts de Claude Code
+// (~/.claude/projects, SC-15): %USERPROFILE% en Windows, $HOME en Unix/WSL
+// (criterio ADR-0012). MEMWALLET_CLAUDE_PROJECTS tiene prioridad (tests,
+// fixtures del scanner). La usa el scanner de backfill (internal/claude).
+func ClaudeProjectsPath() (string, error) {
+	return claudeProjectsPathFor(runtime.GOOS, os.Getenv)
+}
+
+// claudeProjectsPathFor es la versión inyectable de ClaudeProjectsPath
+// (patrón dataDirFor/ClaudeSettingsPath, ADR-0012).
+func claudeProjectsPathFor(goos string, getenv func(string) string) (string, error) {
+	if p := getenv(envClaudeProjectsOverride); p != "" {
+		return p, nil
+	}
+	home, err := userHome(goos, getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".claude", "projects"), nil
 }
 
 // EnsureDataDir crea ~/.memwallet si no existe (idempotente).

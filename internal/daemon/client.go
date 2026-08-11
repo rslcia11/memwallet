@@ -55,14 +55,31 @@ type Client struct {
 	base string // base URL sin slash final
 }
 
-// NewClient construye el Client sobre una base URL (p.ej. DefaultURL()).
+// NewClient construye el Client sobre una base URL (p.ej. DefaultURL()) con
+// el timeout defensivo default de 10s (R4: la sesión del agente NUNCA se
+// bloquea).
 func NewClient(baseURL string) *Client {
+	return newClient(baseURL, 10*time.Second)
+}
+
+// NewClientWithTimeout construye el Client con un presupuesto propio (T-11,
+// D3): el CLI de `sync claude` lo usa con 11 min — el backstop default de
+// 10s no alcanza para un scan que puede tardar minutos (scanTimeout del
+// handler), y el headroom de 1 min deja margen sobre el deadline del daemon.
+func NewClientWithTimeout(baseURL string, timeout time.Duration) *Client {
+	return newClient(baseURL, timeout)
+}
+
+// newClient es el constructor privado compartido: los callers eligen el
+// presupuesto del transporte (10s default; otro valor SOLO con intención
+// explícita, p.ej. el sync manual).
+func newClient(baseURL string, timeout time.Duration) *Client {
 	return &Client{
 		// Timeout defensivo (R4: la sesión del agente NUNCA se bloquea).
 		// El plazo primario es el contexto del caller (el shim usa el
 		// timeout de la tool del agente); este backstop cubre callers que
 		// pasan context.Background().
-		http: &http.Client{Timeout: 10 * time.Second},
+		http: &http.Client{Timeout: timeout},
 		base: strings.TrimSuffix(baseURL, "/"),
 	}
 }
@@ -239,5 +256,15 @@ func (c *Client) Stats(ctx context.Context, q StatsQuery) (StatsResponse, error)
 		path += "?" + params.Encode()
 	}
 	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// SyncClaude implementa POST /v1/sync/claude (REQ-C, T-10/T-11): transporta
+// los filtros del scan al daemon y decodifica los conteos + sessions en el
+// DTO del contrato (decodificación estricta, RNF-4). Es el único camino del
+// CLI `sync claude` hacia el scanner (SC-11: nunca SQL directo, ADR-0011).
+func (c *Client) SyncClaude(ctx context.Context, req SyncClaudeRequest) (SyncClaudeResponse, error) {
+	var out SyncClaudeResponse
+	err := c.do(ctx, http.MethodPost, "/v1/sync/claude", req, &out)
 	return out, err
 }

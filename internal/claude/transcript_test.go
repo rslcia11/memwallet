@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // transcript_test.go — fixtures INLINE (design: sin archivos en testdata):
@@ -25,6 +26,21 @@ func assistantLine(model string, input, cacheRead, cacheCreation, output int, ke
 	return fmt.Sprintf(
 		`{"type":"assistant","requestId":%q,"message":{"id":%q,"model":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":%d}}}`,
 		reqID, msgID, model, input, cacheRead, cacheCreation, output)
+}
+
+// assistantLineTS es como assistantLine pero con timestamp RFC3339Nano
+// (G1, T-5: los turnos de backfill llevan su día real).
+func assistantLineTS(model, ts string, input, cacheRead, cacheCreation, output int, keys ...string) string {
+	reqID, msgID := "", ""
+	if len(keys) > 0 {
+		reqID = keys[0]
+	}
+	if len(keys) > 1 {
+		msgID = keys[1]
+	}
+	return fmt.Sprintf(
+		`{"type":"assistant","requestId":%q,"timestamp":%q,"message":{"id":%q,"model":%q,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":%d}}}`,
+		reqID, ts, msgID, model, input, cacheRead, cacheCreation, output)
 }
 
 // writeTranscript escribe las líneas a <tmp>/<name>.jsonl y devuelve el path.
@@ -234,6 +250,63 @@ func TestParseTranscriptScenarios(t *testing.T) {
 			t.Error("ParseTranscript(missing) = nil error, want error")
 		}
 	})
+}
+
+// TestTurnTimestamp verifica el timestamp real por turno (G1, T-4): parse
+// RFC3339Nano con ms; ausente o inválido → zero (aditivo, retrocompatible).
+func TestTurnTimestamp(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want time.Time
+	}{
+		{
+			name: "timestamp con milisegundos parseado",
+			line: `{"type":"assistant","requestId":"req-1","timestamp":"2026-08-05T21:00:00.123456789Z","message":{"id":"msg-1","model":"m","usage":{"input_tokens":1,"output_tokens":1}}}`,
+			want: time.Date(2026, 8, 5, 21, 0, 0, 123456789, time.UTC),
+		},
+		{
+			name: "sin timestamp → zero",
+			line: `{"type":"assistant","requestId":"req-2","message":{"id":"msg-2","model":"m","usage":{"input_tokens":1,"output_tokens":1}}}`,
+			want: time.Time{},
+		},
+		{
+			name: "timestamp inválido → zero",
+			line: `{"type":"assistant","requestId":"req-3","timestamp":"ayer","message":{"id":"msg-3","model":"m","usage":{"input_tokens":1,"output_tokens":1}}}`,
+			want: time.Time{},
+		},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeTranscript(t, fmt.Sprintf("ts-%d.jsonl", i), []string{tt.line})
+			tr, err := ParseTranscript(path)
+			if err != nil {
+				t.Fatalf("ParseTranscript() error = %v", err)
+			}
+			if len(tr.Turns) != 1 {
+				t.Fatalf("Turns = %d, want 1", len(tr.Turns))
+			}
+			if !tr.Turns[0].Timestamp.Equal(tt.want) {
+				t.Errorf("Timestamp = %v, want %v", tr.Turns[0].Timestamp, tt.want)
+			}
+		})
+	}
+}
+
+// TestTranscriptCwd verifica que el parser captura el cwd de la línea
+// `subtype:"init"` (T-4, D9): la raíz del proyecto para el filtro --project.
+func TestTranscriptCwd(t *testing.T) {
+	path := writeTranscript(t, "session-init.jsonl", []string{
+		`{"type":"system","subtype":"init","cwd":"C:\\repo\\personal","timestamp":"2026-08-05T20:59:00Z"}`,
+		assistantLine("claude-opus-4-8", 100, 40, 10, 20, "req-1", "msg-1"),
+	})
+	tr, err := ParseTranscript(path)
+	if err != nil {
+		t.Fatalf("ParseTranscript() error = %v", err)
+	}
+	if tr.Cwd != `C:\repo\personal` {
+		t.Errorf("Cwd = %q, want %q", tr.Cwd, `C:\repo\personal`)
+	}
 }
 
 // TestDominantModel verifica el modelo más frecuente no-synthetic (D2).

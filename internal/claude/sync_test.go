@@ -7,6 +7,7 @@ import (
 	"log"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
@@ -17,15 +18,20 @@ import (
 // registran las llamadas para verificarlas.
 
 // fakeSessionRepo implementa SessionRepo registrando las llamadas.
+// createErr fuerza un error en CreateSession (G4: ErrAlreadySynced).
 type fakeSessionRepo struct {
-	created  []store.CreateSessionParams
-	lookup   map[string]store.Session // external_id → sesión existente (re-sync)
-	closed   []int64
-	closedID int64 // id de la sesión devuelta por CreateSession
+	created   []store.CreateSessionParams
+	createErr error
+	lookup    map[string]store.Session // external_id → sesión existente (re-sync)
+	closed    []int64
+	closedID  int64 // id de la sesión devuelta por CreateSession
 }
 
 func (f *fakeSessionRepo) CreateSession(_ context.Context, p store.CreateSessionParams) (store.Session, error) {
 	f.created = append(f.created, p)
+	if f.createErr != nil {
+		return store.Session{}, f.createErr
+	}
 	return store.Session{ID: f.closedID, ProjectID: 1, Agent: p.Agent, Model: p.Model, ExternalID: p.ExternalID}, nil
 }
 
@@ -70,6 +76,16 @@ func (f *fakePricer) Price(modelID string, u wallet.Usage) (wallet.Cost, error) 
 // discLogger es un logger que descarta la salida (tests limpios).
 func discLogger() *log.Logger {
 	return log.New(io.Discard, "", 0)
+}
+
+// mustParseTS parsea un RFC3339Nano y corta el test si es inválido.
+func mustParseTS(t *testing.T, s string) time.Time {
+	t.Helper()
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t.Fatalf("parse %q: %v", s, err)
+	}
+	return ts
 }
 
 // newTestSyncer construye un Syncer con fakes y devuelve también los fakes
@@ -295,6 +311,68 @@ func TestSyncSessionRequisitos(t *testing.T) {
 		}
 		if len(sessions.created) != 0 {
 			t.Errorf("sesiones creadas = %d, want 0 (evita model=\"\")", len(sessions.created))
+		}
+	})
+
+	t.Run("SC-8/SC-9: timestamps reales por turno y started_at del primer turno", func(t *testing.T) {
+		ts1 := "2026-08-05T21:00:00.123456789Z"
+		ts2 := "2026-08-05T22:30:00Z"
+		path := writeTranscript(t, "sess-ts.jsonl", []string{
+			assistantLineTS("claude-opus-4-8", ts1, 100, 0, 0, 20, "req-1", "msg-1"),
+			assistantLineTS("claude-opus-4-8", ts2, 200, 0, 0, 5, "req-2", "msg-2"),
+		})
+		sessions := &fakeSessionRepo{closedID: 11}
+		requests := &fakeRequestRepo{}
+		syncer := newTestSyncer(sessions, requests, &fakePricer{})
+
+		if err := syncer.SyncSession(ctx, SyncParams{
+			SessionID: "sess-ts", TranscriptPath: path, Cwd: "/proyecto",
+		}); err != nil {
+			t.Fatalf("SyncSession() error = %v", err)
+		}
+
+		// SC-9: started_at = timestamp del PRIMER turno, no el día del sync.
+		if len(sessions.created) != 1 {
+			t.Fatalf("sesiones creadas = %d, want 1", len(sessions.created))
+		}
+		want1 := mustParseTS(t, ts1)
+		if !sessions.created[0].StartedAt.Equal(want1) {
+			t.Errorf("StartedAt = %v, want %v (día del primer turno)", sessions.created[0].StartedAt, want1)
+		}
+
+		// SC-8: cada request aterriza en el día del turno, no en el del sync.
+		if len(requests.added) != 2 {
+			t.Fatalf("requests = %d, want 2", len(requests.added))
+		}
+		if !requests.added[0].TS.Equal(want1) {
+			t.Errorf("request[0].TS = %v, want %v (día X, no el del sync)", requests.added[0].TS, want1)
+		}
+		want2 := mustParseTS(t, ts2)
+		if !requests.added[1].TS.Equal(want2) {
+			t.Errorf("request[1].TS = %v, want %v", requests.added[1].TS, want2)
+		}
+	})
+
+	t.Run("G4: ErrAlreadySynced → skip sin turnos (no doble conteo)", func(t *testing.T) {
+		path := writeTranscript(t, "sess-g4.jsonl", []string{
+			assistantLine("claude-opus-4-8", 100, 0, 0, 20, "req-1", "msg-1"),
+		})
+		// La sesión YA existe: un proceso concurrente (hook SessionEnd) la
+		// creó primero y perdió la carrera el scanner (D4).
+		sessions := &fakeSessionRepo{closedID: 9, createErr: fmt.Errorf("wrap: %w", store.ErrAlreadySynced)}
+		requests := &fakeRequestRepo{}
+		syncer := newTestSyncer(sessions, requests, &fakePricer{})
+
+		if err := syncer.SyncSession(ctx, SyncParams{
+			SessionID: "sess-g4", TranscriptPath: path, Cwd: "/proyecto",
+		}); err != nil {
+			t.Fatalf("SyncSession() error = %v, want nil (perdedor de la carrera)", err)
+		}
+		if len(requests.added) != 0 {
+			t.Errorf("requests = %d, want 0 (el concurrente es dueño de la sesión)", len(requests.added))
+		}
+		if len(sessions.closed) != 0 {
+			t.Errorf("cerradas = %d, want 0", len(sessions.closed))
 		}
 	})
 }

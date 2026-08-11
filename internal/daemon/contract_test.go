@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"memwallet/internal/daemon"
 )
@@ -273,4 +275,54 @@ func hasProjectStat(projects []daemon.ProjectStat, id int64) bool {
 		}
 	}
 	return false
+}
+
+// TestContractSyncClaude congela el contrato de POST /v1/sync/claude
+// (T-13, SC-10): con el scanner REAL sobre un dir temp (setupDaemonWithDir,
+// T-12) se escribe un transcript pendiente con actividad vieja (>24h, para
+// que el umbral default no lo saltee) y se POSTea el endpoint. El response
+// se decodifica con strictDecode: cualquier campo NUEVO en el wire rompe el
+// test (RNF-4). Los 400 de la tabla de errores del design (since inválido,
+// threshold_hours negativo) también son parte del contrato.
+func TestContractSyncClaude(t *testing.T) {
+	srv, _, projectsDir := setupDaemonWithDir(t)
+
+	// Transcript pendiente con actividad vieja (48h): dedupe → no existe,
+	// umbral 24h → no salta. cwd de la línea init = raíz del proyecto (D9);
+	// el filtro --project por PREFIJO (D9) debe matchear.
+	old := time.Now().Add(-48 * time.Hour).Format(time.RFC3339Nano)
+	writeTranscript(t, projectsDir, "personal-1a2b3c", "abc-def-123", []string{
+		initLine(`C:\repo\personal`, old),
+		assistantLineTS("claude-opus-4-8", old, 100, 40, 10, 20, "req-1", "msg-1"),
+	})
+
+	// Shape congelado del response 200 con un body de filtros (SC-10): un
+	// campo desconocido en el wire rompe strictDecode (RNF-4).
+	status, raw := rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+		daemon.SyncClaudeRequest{Project: `C:\repo`})
+	if status != http.StatusOK {
+		t.Fatalf("POST /v1/sync/claude status = %d, want 200\nbody: %s", status, raw)
+	}
+	var golden daemon.SyncClaudeResponse
+	strictDecode(t, raw, &golden)
+	if golden.Scanned != 1 || golden.Synced != 1 || golden.Skipped != 0 || golden.Errors != 0 {
+		t.Errorf("shape sync/claude = %+v, want scanned 1/synced 1/skipped 0/errors 0", golden)
+	}
+	if !reflect.DeepEqual(golden.Sessions, []string{"abc-def-123"}) {
+		t.Errorf("Sessions = %v, want [abc-def-123]", golden.Sessions)
+	}
+
+	// 400 since inválido (tabla de errores del design).
+	status, raw = rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+		daemon.SyncClaudeRequest{Since: "ayer"})
+	if status != http.StatusBadRequest {
+		t.Errorf("since inválido status = %d, want 400\nbody: %s", status, raw)
+	}
+
+	// 400 threshold_hours negativo.
+	status, raw = rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
+		daemon.SyncClaudeRequest{ThresholdHours: -1})
+	if status != http.StatusBadRequest {
+		t.Errorf("threshold_hours negativo status = %d, want 400\nbody: %s", status, raw)
+	}
 }

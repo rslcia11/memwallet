@@ -179,6 +179,85 @@ func TestClaudeSettingsPathFor(t *testing.T) {
 	}
 }
 
+// TestClaudeProjectsPathFor verifica la resolución de ~/.claude/projects
+// (SC-15, T-3): %USERPROFILE% en Windows, $HOME en Unix/WSL, con override
+// MEMWALLET_CLAUDE_PROJECTS. Mismo patrón que ClaudeSettingsPath (ADR-0012).
+func TestClaudeProjectsPathFor(t *testing.T) {
+	tests := []struct {
+		name   string
+		goos   string
+		env    map[string]string
+		want   string
+		hasErr bool
+	}{
+		{
+			name: "windows usa USERPROFILE",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\founder`},
+			want: filepath.Join(`C:\Users\founder`, ".claude", "projects"),
+		},
+		{
+			name: "unix usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", ".claude", "projects"),
+		},
+		{
+			name: "wsl usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", ".claude", "projects"),
+		},
+		{
+			name: "override MEMWALLET_CLAUDE_PROJECTS",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\ignored`, "MEMWALLET_CLAUDE_PROJECTS": `D:\custom\projects`},
+			want: `D:\custom\projects`,
+		},
+		{
+			name: "sin home cae al fallback sin error",
+			goos: "windows",
+			env:  map[string]string{},
+			// El fallback es os.UserHomeDir(): no podemos forzar su valor,
+			// solo verificamos que no haya error y devuelva algo no vacío.
+			want:   "",
+			hasErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := func(k string) string { return tt.env[k] }
+			got, err := claudeProjectsPathFor(tt.goos, getenv)
+			if (err != nil) != tt.hasErr {
+				t.Fatalf("claudeProjectsPathFor() error = %v, wantErr %v", err, tt.hasErr)
+			}
+			if tt.want == "" {
+				if got == "" {
+					t.Fatal("claudeProjectsPathFor() devolvió vacío, queríamos fallback no vacío")
+				}
+				return
+			}
+			if got != tt.want {
+				t.Errorf("claudeProjectsPathFor(%s) = %q, want %q", tt.goos, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestClaudeProjectsPathReal sanity check: ClaudeProjectsPath() real no
+// falla en la plataforma actual.
+func TestClaudeProjectsPathReal(t *testing.T) {
+	path, err := ClaudeProjectsPath()
+	if err != nil {
+		t.Fatalf("ClaudeProjectsPath() error = %v", err)
+	}
+	if path == "" {
+		t.Fatal("ClaudeProjectsPath() vacío")
+	}
+	t.Logf("ClaudeProjectsPath() en %s = %s", runtime.GOOS, path)
+}
+
 // TestClaudeSettingsPathReal sanity check: ClaudeSettingsPath() real no
 // falla en la plataforma actual.
 func TestClaudeSettingsPathReal(t *testing.T) {
