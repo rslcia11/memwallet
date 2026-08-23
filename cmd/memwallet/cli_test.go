@@ -76,6 +76,19 @@ func setupDaemonServerCLIWithDir(t *testing.T) (*daemon.Server, *daemon.Client, 
 			Logger:      log.New(io.Discard, "claude/scanner: ", 0),
 			ProjectsDir: projectsDir,
 		}),
+		// ADR-0016: requerido por daemon.New; DBPath apunta a un archivo
+		// inexistente a propósito (los tests de sync claude no ejercitan
+		// opencode) — el Scanner lo trata como no-op, no como error.
+		OpencodeScanner: opencode.NewScanner(opencode.ScannerDeps{
+			Syncer: opencode.NewSyncer(opencode.SyncDeps{
+				Sessions: store.NewSessionRepo(st.DB()),
+				Requests: store.NewRequestRepo(st.DB()),
+				Pricer:   wallet.NewPricer(pricing),
+				Logger:   log.New(io.Discard, "opencode/sync: ", 0),
+			}),
+			Logger: log.New(io.Discard, "opencode/scanner: ", 0),
+			DBPath: filepath.Join(t.TempDir(), "opencode", "opencode.db"),
+		}),
 	})
 	if err := srv.Start("127.0.0.1:0"); err != nil {
 		t.Fatalf("Start() error = %v", err)

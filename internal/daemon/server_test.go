@@ -13,6 +13,7 @@ import (
 
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
+	"memwallet/internal/opencode"
 )
 
 // errEnvelope es la forma del error uniforme del design §3:
@@ -765,6 +766,23 @@ func TestNewRequiereScanner(t *testing.T) {
 	daemon.New(deps)
 }
 
+// TestNewRequiereOpencodeScanner cubre el seam del backfill de opencode.db
+// (ADR-0016): Deps.OpencodeScanner es REQUERIDO — New panica si nil (mismo
+// patrón fail-fast que Deps.Scanner).
+func TestNewRequiereOpencodeScanner(t *testing.T) {
+	st, cleanup := openTestStore(t)
+	defer cleanup()
+	deps, _ := depsForStore(t, st)
+	deps.Scanner = &stubScanner{}
+	deps.OpencodeScanner = nil // ausente a propósito: composición incompleta
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("New() con OpencodeScanner nil no panicó, want panic de composición (ADR-0016)")
+		}
+	}()
+	daemon.New(deps)
+}
+
 // --- POST /v1/sync/claude (REQ-C, T-10) ------------------------------------
 
 // TestSyncClaude cubre el handler del backfill (REQ-C, T-10): traduce el
@@ -843,6 +861,91 @@ func TestSyncClaude(t *testing.T) {
 		srv, _ := setupDaemonWithScanner(t, &stubScanner{err: errors.New("transcript corrupto")})
 		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/claude",
 			daemon.SyncClaudeRequest{})
+		if env.Error.Code != "internal" {
+			t.Errorf("code = %q, want internal", env.Error.Code)
+		}
+		if !strings.Contains(env.Error.Message, "scan:") {
+			t.Errorf("message = %q, want mención del scan", env.Error.Message)
+		}
+	})
+}
+
+// --- POST /v1/sync/opencode (ADR-0016) --------------------------------------
+
+// TestSyncOpencode es el homólogo de TestSyncClaude para el backfill de
+// opencode.db: mismo shape de contrato, mismos 400s, mismo mapeo a
+// ScanOptions/ScanResult.
+func TestSyncOpencode(t *testing.T) {
+	t.Run("200 con conteos + sessions y traducción a ScanOptions", func(t *testing.T) {
+		stub := &stubOpencodeScanner{result: opencode.ScanResult{
+			Scanned: 3, Synced: 2, Skipped: 1, Errors: 0,
+			Sessions: []string{"ses_aaa", "ses_bbb"},
+		}}
+		srv, _ := setupDaemonWithOpencodeScanner(t, stub)
+
+		status, raw := rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/opencode",
+			daemon.SyncOpencodeRequest{
+				DryRun: true, Project: `C:\repo\personal`,
+				Since: "2026-07-01T00:00:00Z", Force: true, ThresholdHours: 12,
+			})
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200\nbody: %s", status, raw)
+		}
+		var resp daemon.SyncOpencodeResponse
+		strictDecode(t, raw, &resp)
+		if resp.Scanned != 3 || resp.Synced != 2 || resp.Skipped != 1 || resp.Errors != 0 {
+			t.Errorf("resp = %+v, want scanned=3 synced=2 skipped=1 errors=0", resp)
+		}
+		if len(resp.Sessions) != 2 || resp.Sessions[0] != "ses_aaa" || resp.Sessions[1] != "ses_bbb" {
+			t.Errorf("sessions = %v, want [ses_aaa ses_bbb]", resp.Sessions)
+		}
+
+		if !stub.opts.DryRun || stub.opts.Project != `C:\repo\personal` || !stub.opts.Force {
+			t.Errorf("opts = %+v, want dry_run/project/force", stub.opts)
+		}
+		if want := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC); !stub.opts.Since.Equal(want) {
+			t.Errorf("opts.since = %v, want %v", stub.opts.Since, want)
+		}
+		if stub.opts.Threshold != 12*time.Hour {
+			t.Errorf("opts.threshold = %v, want 12h", stub.opts.Threshold)
+		}
+	})
+
+	t.Run("200 con sessions [] cuando no hay candidatas (nunca null)", func(t *testing.T) {
+		stub := &stubOpencodeScanner{result: opencode.ScanResult{Scanned: 0}}
+		srv, _ := setupDaemonWithOpencodeScanner(t, stub)
+		status, raw := rawJSON(t, srv.Addr(), http.MethodPost, "/v1/sync/opencode",
+			daemon.SyncOpencodeRequest{})
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200\nbody: %s", status, raw)
+		}
+		if !strings.Contains(string(raw), `"sessions":[]`) {
+			t.Errorf("body = %s, want \"sessions\":[] (proyección estable)", raw)
+		}
+	})
+
+	t.Run("400 since inválido (RFC3339)", func(t *testing.T) {
+		srv, _ := setupDaemonWithOpencodeScanner(t, &stubOpencodeScanner{})
+		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/opencode",
+			daemon.SyncOpencodeRequest{Since: "no-es-fecha"})
+		if env.Error.Code != "bad_request" {
+			t.Errorf("code = %q, want bad_request", env.Error.Code)
+		}
+	})
+
+	t.Run("400 threshold_hours negativo", func(t *testing.T) {
+		srv, _ := setupDaemonWithOpencodeScanner(t, &stubOpencodeScanner{})
+		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/opencode",
+			daemon.SyncOpencodeRequest{ThresholdHours: -3})
+		if env.Error.Code != "bad_request" {
+			t.Errorf("code = %q, want bad_request", env.Error.Code)
+		}
+	})
+
+	t.Run("500 cuando el scan falla", func(t *testing.T) {
+		srv, _ := setupDaemonWithOpencodeScanner(t, &stubOpencodeScanner{err: errors.New("opencode.db corrupta")})
+		env := httpErr(t, srv.Addr(), http.MethodPost, "/v1/sync/opencode",
+			daemon.SyncOpencodeRequest{})
 		if env.Error.Code != "internal" {
 			t.Errorf("code = %q, want internal", env.Error.Code)
 		}

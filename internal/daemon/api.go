@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"memwallet/internal/claude"
+	"memwallet/internal/opencode"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -33,8 +34,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /v1/memories", s.handleSaveMemory)
 	m.HandleFunc("GET /v1/memories", s.handleListMemories)
 	m.HandleFunc("GET /v1/stats", s.handleStats)
-	m.HandleFunc("GET /v1/projects/{id}", s.handleProjectByID) // adición B5 (T-22)
-	m.HandleFunc("POST /v1/sync/claude", s.handleSyncClaude)   // REQ-C (T-10)
+	m.HandleFunc("GET /v1/projects/{id}", s.handleProjectByID)   // adición B5 (T-22)
+	m.HandleFunc("POST /v1/sync/claude", s.handleSyncClaude)     // REQ-C (T-10)
+	m.HandleFunc("POST /v1/sync/opencode", s.handleSyncOpencode) // ADR-0016
 }
 
 // --- DTOs del contrato (design §3, addendum Q1) ----------------------------
@@ -209,6 +211,30 @@ type SyncClaudeRequest struct {
 // conteos del scan + session_ids de las sincronizadas (o candidatas en
 // dry-run). Sessions se normaliza a [] (nunca null, proyección estable).
 type SyncClaudeResponse struct {
+	Scanned  int      `json:"scanned"`
+	Synced   int      `json:"synced"`
+	Skipped  int      `json:"skipped"`
+	Errors   int      `json:"errors"`
+	Sessions []string `json:"sessions"`
+}
+
+// --- DTOs de POST /v1/sync/opencode (ADR-0016) ------------------------------
+
+// SyncOpencodeRequest es el body de POST /v1/sync/opencode: mismos filtros
+// que SyncClaudeRequest (Project filtra por prefijo del directory de la
+// sesión de opencode, Since limita el backfill window, Force ignora el
+// umbral de actividad, DryRun solo contabiliza).
+type SyncOpencodeRequest struct {
+	DryRun         bool   `json:"dry_run"`
+	Project        string `json:"project"`
+	Since          string `json:"since"`
+	Force          bool   `json:"force"`
+	ThresholdHours int    `json:"threshold_hours"`
+}
+
+// SyncOpencodeResponse es la response 200 de POST /v1/sync/opencode: mismo
+// shape que SyncClaudeResponse. Sessions se normaliza a [] (nunca null).
+type SyncOpencodeResponse struct {
 	Scanned  int      `json:"scanned"`
 	Synced   int      `json:"synced"`
 	Skipped  int      `json:"skipped"`
@@ -719,6 +745,60 @@ func (s *Server) handleSyncClaude(w http.ResponseWriter, r *http.Request) {
 		sessions = []string{} // "sessions": [] en vez de null (proyección estable)
 	}
 	writeJSON(w, http.StatusOK, SyncClaudeResponse{
+		Scanned:  res.Scanned,
+		Synced:   res.Synced,
+		Skipped:  res.Skipped,
+		Errors:   res.Errors,
+		Sessions: sessions,
+	})
+}
+
+// handleSyncOpencode responde POST /v1/sync/opencode (ADR-0016): mismo
+// contrato y mismo presupuesto (scanTimeout) que handleSyncClaude, traduce
+// el request a opencode.ScanOptions y corre el scanner inyectado (seam
+// ADR-0008).
+func (s *Server) handleSyncOpencode(w http.ResponseWriter, r *http.Request) {
+	var req SyncOpencodeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	var since time.Time
+	if req.Since != "" {
+		t, err := time.Parse(time.RFC3339, req.Since)
+		if err != nil {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "since inválido (RFC3339): %q", req.Since)
+			return
+		}
+		since = t
+	}
+	if req.ThresholdHours < 0 {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "threshold_hours no puede ser negativo")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
+	defer cancel()
+	res, err := s.deps.OpencodeScanner.Run(ctx, opencode.ScanOptions{
+		Project:   req.Project,
+		Since:     since,
+		Force:     req.Force,
+		Threshold: time.Duration(req.ThresholdHours) * time.Hour,
+		DryRun:    req.DryRun,
+	})
+	if ctx.Err() != nil {
+		writeErrorf(w, http.StatusInternalServerError, "internal", "scan: excedió el presupuesto (10 min)")
+		return
+	}
+	if err != nil {
+		writeErrorf(w, http.StatusInternalServerError, "internal", "scan: %v", err)
+		return
+	}
+	sessions := res.Sessions
+	if sessions == nil {
+		sessions = []string{}
+	}
+	writeJSON(w, http.StatusOK, SyncOpencodeResponse{
 		Scanned:  res.Scanned,
 		Synced:   res.Synced,
 		Skipped:  res.Skipped,

@@ -16,6 +16,7 @@ import (
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
 	"memwallet/internal/memory"
+	"memwallet/internal/opencode"
 	"memwallet/internal/redact"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
@@ -34,8 +35,11 @@ func openTestStore(t *testing.T) (*store.Store, func()) {
 
 // depsForStore arma la composición del daemon para una store ya abierta
 // (pricing default embebido + memory.Service con el redactor real + los
-// repos concretos del store) SIN Scanner. La componen los setupDaemon*
-// (que inyectan el scanner) y el test de composición nil→panic (T-9).
+// repos concretos del store) SIN Scanner (los setupDaemon* lo inyectan; el
+// test de composición nil→panic lo deja en nil a propósito). OpencodeScanner
+// SÍ lleva un stub por default (ADR-0016): es requerido por New() y los
+// tests de claude no lo ejercitan — setupDaemonWithOpencodeScanner lo
+// pisa cuando hace falta.
 func depsForStore(t *testing.T, st *store.Store) (daemon.Deps, wallet.Pricing) {
 	t.Helper()
 	pricing, err := wallet.LoadDefaultPricing()
@@ -47,13 +51,14 @@ func depsForStore(t *testing.T, st *store.Store) (daemon.Deps, wallet.Pricing) {
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
 	return daemon.Deps{
-		Store:    st,
-		Sessions: store.NewSessionRepo(st.DB()),
-		Requests: store.NewRequestRepo(st.DB()),
-		Projects: store.NewProjectRepo(st.DB()),
-		Stats:    store.NewStatsRepo(st.DB()),
-		Pricer:   wallet.NewPricer(pricing),
-		Memory:   memSvc,
+		Store:           st,
+		Sessions:        store.NewSessionRepo(st.DB()),
+		Requests:        store.NewRequestRepo(st.DB()),
+		Projects:        store.NewProjectRepo(st.DB()),
+		Stats:           store.NewStatsRepo(st.DB()),
+		Pricer:          wallet.NewPricer(pricing),
+		Memory:          memSvc,
+		OpencodeScanner: &stubOpencodeScanner{},
 	}, pricing
 }
 
@@ -134,6 +139,32 @@ type stubScanner struct {
 func (s *stubScanner) Run(_ context.Context, opts claude.ScanOptions) (claude.ScanResult, error) {
 	s.opts = opts
 	return s.result, s.err
+}
+
+// stubOpencodeScanner es el homólogo de stubScanner para el backfill de
+// opencode.db (ADR-0016): registra las opciones recibidas y devuelve el
+// resultado/error configurado.
+type stubOpencodeScanner struct {
+	result opencode.ScanResult
+	err    error
+	opts   opencode.ScanOptions
+}
+
+func (s *stubOpencodeScanner) Run(_ context.Context, opts opencode.ScanOptions) (opencode.ScanResult, error) {
+	s.opts = opts
+	return s.result, s.err
+}
+
+// setupDaemonWithOpencodeScanner levanta un daemon REAL sobre DB temp con
+// el OpencodeScanner INYECTADO (stub para los tests de handler, ADR-0016).
+func setupDaemonWithOpencodeScanner(t *testing.T, scanner daemon.OpencodeScanner) (*daemon.Server, *daemon.Client) {
+	t.Helper()
+	st, cleanup := openTestStore(t)
+	t.Cleanup(cleanup)
+	deps, _ := depsForStore(t, st)
+	deps.Scanner = &stubScanner{}
+	deps.OpencodeScanner = scanner
+	return startDaemon(t, deps)
 }
 
 // mustCreateSession crea una sesión vía Client y falla el test si no da

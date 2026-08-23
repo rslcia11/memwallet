@@ -65,6 +65,7 @@ const usage = `memwallet — contabilidad de tokens + memoria persistente (v0.1)
 
 Uso:
   memwallet daemon [--hooks-claude] [--scan-claude] [--scan-claude-interval <dur>]
+                   [--scan-opencode] [--scan-opencode-interval <dur>]
                                                arranca el daemon HTTP loopback /v1
   memwallet health                             estado del daemon (status/version/db)
   memwallet stats [--project <id>] [--from RFC3339] [--to RFC3339]
@@ -77,6 +78,8 @@ Uso:
   memwallet hooks install|uninstall            instala/revierte el hook SessionEnd de Claude Code (RF-14)
   memwallet sync claude [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
                                                escanea ~/.claude/projects/*/ y sincroniza transcripts (REQ-A)
+  memwallet sync opencode [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
+                                               escanea opencode.db y sincroniza sesiones (ADR-0016)
   memwallet help                               esta ayuda
 
 Env:
@@ -94,12 +97,13 @@ func newClientDefault() *daemon.Client {
 	return daemon.NewClient(daemon.DefaultURL())
 }
 
-// syncClaudeClient construye el client del comando `sync claude` (D3): el
-// MISMO base URL del daemon (env MEMWALLET_URL, default loopback — patrón
-// cmdHooks) pero con el timeout de headroom (11 min) en vez del backstop de
-// 10s de NewClient: un scan de transcripts puede tardar minutos y el budget
-// del handler es 10 min. Los tests lo ejercitan apuntando la env al daemon
-// de test (MEMWALLET_URL) y pasando run(..., nil) para que gane este factory.
+// syncClaudeClient construye el client de los comandos `sync claude` y
+// `sync opencode` (D3, ADR-0016: mismo budget, se reusa): el MISMO base URL
+// del daemon (env MEMWALLET_URL, default loopback — patrón cmdHooks) pero
+// con el timeout de headroom (11 min) en vez del backstop de 10s de
+// NewClient: un scan puede tardar minutos y el budget del handler es 10
+// min. Los tests lo ejercitan apuntando la env al daemon de test
+// (MEMWALLET_URL) y pasando run(..., nil) para que gane este factory.
 func syncClaudeClient() *daemon.Client {
 	return daemon.NewClientWithTimeout(daemon.DefaultURL(), syncClaudeClientTimeout)
 }
@@ -139,12 +143,17 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		// D3: el client del sync lleva timeout con headroom (11 min sobre
 		// el budget de 10 min del handler); el default de 10s de NewClient
 		// cortaría un scan legítimo. El factory inyectado (tests) gana
-		// sobre syncClaudeClient (que apunta a DefaultURL()/MEMWALLET_URL).
+		// sobre syncClaudeClient (que apunta a DefaultURL()/MEMWALLET_URL,
+		// mismo timeout reusado por sync opencode, ADR-0016).
 		factory := newClient
 		if !injected {
 			factory = syncClaudeClient
 		}
-		err = cmdSyncClaude(ctx, args[1:], factory, stdout)
+		if len(args) > 1 && args[1] == "opencode" {
+			err = cmdSyncOpencode(ctx, args[1:], factory, stdout)
+		} else {
+			err = cmdSyncClaude(ctx, args[1:], factory, stdout)
+		}
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -216,15 +225,28 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Logger:   logger,
 	})
 	scanner := claude.NewScanner(claude.ScannerDeps{Syncer: syncer, Logger: logger})
-	srv := daemon.New(daemon.Deps{
-		Store:    st,
+	// Homólogo para opencode.db (ADR-0016): mismo criterio D1 (un único
+	// syncer detrás del scanner), sin conexión propia sostenida — el
+	// Scanner abre/cierra su lectura de opencode.db en cada Run() (evita
+	// exigir que exista al arrancar el daemon; resiliencia si OpenCode se
+	// instala después).
+	opencodeSyncer := opencode.NewSyncer(opencode.SyncDeps{
 		Sessions: store.NewSessionRepo(st.DB()),
 		Requests: store.NewRequestRepo(st.DB()),
-		Projects: store.NewProjectRepo(st.DB()),
-		Stats:    store.NewStatsRepo(st.DB()),
 		Pricer:   wallet.NewPricer(pricing),
-		Memory:   memSvc,
-		Scanner:  scanner,
+		Logger:   logger,
+	})
+	opencodeScanner := opencode.NewScanner(opencode.ScannerDeps{Syncer: opencodeSyncer, Logger: logger})
+	srv := daemon.New(daemon.Deps{
+		Store:           st,
+		Sessions:        store.NewSessionRepo(st.DB()),
+		Requests:        store.NewRequestRepo(st.DB()),
+		Projects:        store.NewProjectRepo(st.DB()),
+		Stats:           store.NewStatsRepo(st.DB()),
+		Pricer:          wallet.NewPricer(pricing),
+		Memory:          memSvc,
+		Scanner:         scanner,
+		OpencodeScanner: opencodeScanner,
 	})
 	registerClaudeHooks(srv, hooksClaudeEnabled(f.hooksClaude), logger, syncer)
 	if err := srv.Start(daemon.DefaultAddr); err != nil {
@@ -235,6 +257,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 	// (G5 — el paquete daemon queda HTTP puro). Off default → no-op (SC-13);
 	// el ctx de signal.NotifyContext lo detiene junto al daemon (SC-14).
 	startScanTicker(ctx, f, scanner, logger)
+	startOpencodeScanTicker(ctx, f, opencodeScanner, logger)
 	fmt.Fprintf(stderr, "memwallet: daemon en http://%s (db %s, v0.1.0)\n", srv.Addr(), dbPath)
 
 	<-ctx.Done()
@@ -250,11 +273,14 @@ func runDaemon(args []string, stderr io.Writer) int {
 }
 
 // daemonFlags son los flags del subcomando daemon (T-15). scanClaude OFF
-// por defecto (SC-13); scanInterval = 30m default (SC-14).
+// por defecto (SC-13); scanInterval = 30m default (SC-14). scanOpencode
+// (ADR-0016) sigue el MISMO criterio: OFF por defecto, mismo intervalo.
 type daemonFlags struct {
-	hooksClaude  bool
-	scanClaude   bool
-	scanInterval time.Duration
+	hooksClaude          bool
+	scanClaude           bool
+	scanInterval         time.Duration
+	scanOpencode         bool
+	scanOpencodeInterval time.Duration
 }
 
 // parseDaemonFlags registra y parsea los flags de `memwallet daemon`.
@@ -271,6 +297,10 @@ func parseDaemonFlags(args []string) (daemonFlags, error) {
 		"ejecutar el scanner de transcripts de Claude Code periódicamente (REQ-E, off default)")
 	fs.DurationVar(&f.scanInterval, "scan-claude-interval", defaultScanInterval,
 		"intervalo del escaneo periódico (default 30m)")
+	fs.BoolVar(&f.scanOpencode, "scan-opencode", false,
+		"ejecutar el scanner de opencode.db periódicamente (ADR-0016, off default)")
+	fs.DurationVar(&f.scanOpencodeInterval, "scan-opencode-interval", defaultScanInterval,
+		"intervalo del escaneo periódico de opencode.db (default 30m)")
 	if err := fs.Parse(args); err != nil {
 		return daemonFlags{}, err
 	}
@@ -317,6 +347,42 @@ func startScanTicker(ctx context.Context, f daemonFlags, scanner scanRunner, log
 		return
 	}
 	go runScanLoop(ctx, f.scanInterval, scanner, logger)
+}
+
+// opencodeScanRunner es el homólogo de scanRunner para opencode.db
+// (ADR-0016): la implementa *opencode.Scanner (composición root en
+// runDaemon) y los spies de los tests.
+type opencodeScanRunner interface {
+	Run(ctx context.Context, opts opencode.ScanOptions) (opencode.ScanResult, error)
+}
+
+// runOpencodeScanLoop es el homólogo de runScanLoop para opencode.db.
+func runOpencodeScanLoop(ctx context.Context, interval time.Duration, scanner opencodeScanRunner, logger *log.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			res, err := scanner.Run(ctx, opencode.ScanOptions{Threshold: defaultScanThreshold})
+			if err != nil {
+				logger.Printf("scan-opencode: %v", err)
+			} else {
+				logger.Printf("scan-opencode: %d escaneados, %d sincronizados, %d salteados, %d errores",
+					res.Scanned, res.Synced, res.Skipped, res.Errors)
+			}
+		}
+	}
+}
+
+// startOpencodeScanTicker es el homólogo de startScanTicker para
+// opencode.db (ADR-0016): no-op si --scan-opencode está off.
+func startOpencodeScanTicker(ctx context.Context, f daemonFlags, scanner opencodeScanRunner, logger *log.Logger) {
+	if !f.scanOpencode {
+		return
+	}
+	go runOpencodeScanLoop(ctx, f.scanOpencodeInterval, scanner, logger)
 }
 
 // hooksClaudeEnabled resuelve la activación de los hooks de Claude Code
@@ -678,6 +744,48 @@ func cmdSyncClaude(ctx context.Context, args []string, newClient func() *daemon.
 	})
 	if err != nil {
 		return fmt.Errorf("sync claude: %w", err)
+	}
+
+	fmt.Fprintf(stdout, "scanned: %d, sincronizados: %d, saltados: %d, errores: %d\n",
+		resp.Scanned, resp.Synced, resp.Skipped, resp.Errors)
+	for _, s := range resp.Sessions {
+		fmt.Fprintf(stdout, "  %s\n", s)
+	}
+	return nil
+}
+
+// --- sync opencode (ADR-0016) ------------------------------------------------
+
+// cmdSyncOpencode implementa `memwallet sync opencode` (ADR-0016): el
+// escaneo manual/periódico de opencode.db — reemplaza la dependencia del
+// push en vivo del shim (que exige el daemon corriendo en el instante
+// exacto del evento) por una fuente de verdad leída de la base local de
+// OpenCode. Mismo shape de flags y mismo criterio de errores que
+// cmdSyncClaude (Client.SyncOpencode, ADR-0011: nunca SQL directo).
+func cmdSyncOpencode(ctx context.Context, args []string, newClient func() *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 || args[0] != "opencode" {
+		return errors.New("sync: uso: memwallet sync opencode [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]")
+	}
+	fs := flag.NewFlagSet("sync opencode", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dryRun := fs.Bool("dry-run", false, "listar las sesiones a sincronizar sin escribir")
+	project := fs.String("project", "", "filtrar por prefijo del directory de la sesión")
+	sinceRaw := fs.String("since", "", "solo sesiones con actividad posterior a RFC3339")
+	force := fs.Bool("force", false, "ignorar el umbral de actividad (mantiene el dedupe)")
+	thresholdHours := fs.Int("threshold", 0, "umbral de actividad en horas (default 24h)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("sync opencode: %w", err)
+	}
+
+	resp, err := newClient().SyncOpencode(ctx, daemon.SyncOpencodeRequest{
+		DryRun:         *dryRun,
+		Project:        *project,
+		Since:          *sinceRaw,
+		Force:          *force,
+		ThresholdHours: *thresholdHours,
+	})
+	if err != nil {
+		return fmt.Errorf("sync opencode: %w", err)
 	}
 
 	fmt.Fprintf(stdout, "scanned: %d, sincronizados: %d, saltados: %d, errores: %d\n",

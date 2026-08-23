@@ -268,3 +268,12 @@ func (c *Client) SyncClaude(ctx context.Context, req SyncClaudeRequest) (SyncCla
 	err := c.do(ctx, http.MethodPost, "/v1/sync/claude", req, &out)
 	return out, err
 }
+
+// SyncOpencode implementa POST /v1/sync/opencode (ADR-0016): mismo criterio
+// que SyncClaude — único camino del CLI `sync opencode` hacia el scanner
+// (nunca SQL directo, ADR-0011).
+func (c *Client) SyncOpencode(ctx context.Context, req SyncOpencodeRequest) (SyncOpencodeResponse, error) {
+	var out SyncOpencodeResponse
+	err := c.do(ctx, http.MethodPost, "/v1/sync/opencode", req, &out)
+	return out, err
+}

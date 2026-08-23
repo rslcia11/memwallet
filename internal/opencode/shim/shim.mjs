@@ -29,7 +29,7 @@
 // se rompe si el daemon está caído). SIN cola en v0.1 (retry-off: si
 // falla, se descarta y se loguea — decisión del design §7).
 //
-// NOTA DE TOKENS (addendum 2026-08-10, ADR-0007):
+// NOTA DE TOKENS (hotfix dogfooding 2026-08-11, addendum ADR-0007):
 // opencode >= AI SDK v6 NO normaliza input a total inclusive: reporta
 // message.tokens.input como el REMANENTE no cacheado (inputTokens −
 // cacheRead − cacheWrite; verificado en la versión instalada 1.2.27). El
@@ -40,14 +40,23 @@
 //                   contabiliza en v0.1, design §5)
 //   cached_tokens = Δ tokens.cache.read       (subconjunto, facturado a
 //                                              cache_read_rate por el wallet)
-//   output_tokens = Δ (tokens.output + tokens.reasoning)
-//                  (Anthropic factura reasoning como output; opencode
-//                   no lo desglosa: reasoningTokens queda undefined y
-//                   outputTokens lleva el total combinado)
-// Riesgo documentado en ADR-0007 (addendum): si una versión futura de
-// opencode vuelve a reportar input inclusive, esta suma duplicaría cache
-// read. La defensa del daemon (cached>input → input+=cached) hace el
-// mismo chequeo en el punto de entrada — reverificar esta NOTA en cada
+//   output_tokens = Δ tokens.output           (INCLUSIVE: el total
+//                  facturado de salida — completion_tokens)
+// tokens.output NO se suma con tokens.reasoning en NINGÚN provider:
+//   - OpenAI-compatible (kimi-k3/Moonshot): tokens.output ES el
+//     completion_tokens total, que YA INCLUYE el reasoning (verificado
+//     empíricamente 2026-08-11: 46 requests de kimi-k3 — el wallet
+//     reprodujo el dashboard Moonshot AL CENTAVO usando solo output;
+//     tokens.reasoning separado es un estimado del stream
+//     reasoning_content, NO un contador de billing).
+//   - Anthropic: tokens.output ya lleva el total combinado y tokens.
+//     reasoning queda undefined.
+// tokens.reasoning (cuando existe) es un dato de OBSERVABILIDAD, NUNCA se
+// suma al costo: sumarlo duplica output. El doble conteo de reasoning
+// (output + reasoning) fue el bug #17566 de opencode v1 — si un upgrade
+// vuelve a separar visibleOutputTokens de reasoningTokens, reverificar
+// esta NOTA. La defensa del daemon (cached>input → input+=cached) sigue
+// haciendo el mismo chequeo en el punto de entrada — reverificar en cada
 // upgrade de opencode.
 
 import { appendFileSync } from "node:fs"
@@ -172,6 +181,7 @@ function renderEnvelope(envelope) {
 //   deltas POR MENSAJE (los tokens de cada AssistantMessage crecen de
 //   forma monotónica durante el streaming; el delta por mensaje suma
 //   correcto en sesiones multi-mensaje, a diferencia del total por sesión).
+//   reasoning se trackea solo como observabilidad (nunca se factura).
 
 const sessions = new Map()
 const lastTokens = new Map()
@@ -285,13 +295,16 @@ async function reportTokens(client, entry, info) {
   }
   const key = `${info.sessionID}/${info.id}`
   const d = deltaTokens(key, tokens)
-  if (d.input + d.output + d.reasoning <= 0) return
+  if (d.input + d.output <= 0) return
   // input = remanente + cache read: opencode >= AI SDK v6 reporta
   // tokens.input como el remanente NO cacheado; el contrato del daemon
   // exige el total inclusive (uncached + cached) — addendum 2026-08-10.
+  // output = Δ tokens.output SIN sumar reasoning (hotfix 2026-08-11):
+  // completion_tokens ya incluye reasoning en OpenAI-compatible y
+  // Anthropic; sumarlo es el doble conteo del bug #17566 de opencode v1.
   const body = {
     input_tokens: d.input + d.cacheRead,
-    output_tokens: d.output + d.reasoning, // reasoning se factura como output
+    output_tokens: d.output, // inclusive — el daemon factura output total
     cached_tokens: d.cacheRead, // cache write NO se contabiliza en v0.1
   }
   const resp = await post(`/v1/sessions/${entry.daemonSessionID}/requests`, body)

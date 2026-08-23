@@ -25,6 +25,10 @@ const envClaudeSettingsOverride = "MEMWALLET_CLAUDE_SETTINGS"
 // fixtures del scanner). ADR-0012, mismo patrón que los anteriores.
 const envClaudeProjectsOverride = "MEMWALLET_CLAUDE_PROJECTS"
 
+// envOpencodeDBOverride anula la ruta de la SQLite de OpenCode (tests,
+// fixtures del scanner). ADR-0012/ADR-0016, mismo patrón que los anteriores.
+const envOpencodeDBOverride = "MEMWALLET_OPENCODE_DB"
+
 // DataDir devuelve la ruta absoluta del directorio de datos (~/.memwallet),
 // resolviendo el home según la plataforma (ADR-0012):
 //   - Windows: %USERPROFILE%
@@ -110,6 +114,28 @@ func claudeProjectsPathFor(goos string, getenv func(string) string) (string, err
 		return "", err
 	}
 	return filepath.Join(home, ".claude", "projects"), nil
+}
+
+// OpencodeDBPath devuelve la ruta de la base SQLite de OpenCode
+// (~/.local/share/opencode/opencode.db, ADR-0016): verificado empíricamente
+// que OpenCode usa esa ruta XDG-style tanto en Windows nativo como en
+// Unix/WSL (no %APPDATA%). MEMWALLET_OPENCODE_DB tiene prioridad (tests,
+// fixtures del scanner). La usa el scanner de backfill (internal/opencode).
+func OpencodeDBPath() (string, error) {
+	return opencodeDBPathFor(runtime.GOOS, os.Getenv)
+}
+
+// opencodeDBPathFor es la versión inyectable de OpencodeDBPath (patrón
+// dataDirFor/ClaudeProjectsPath, ADR-0012).
+func opencodeDBPathFor(goos string, getenv func(string) string) (string, error) {
+	if p := getenv(envOpencodeDBOverride); p != "" {
+		return p, nil
+	}
+	home, err := userHome(goos, getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "share", "opencode", "opencode.db"), nil
 }
 
 // EnsureDataDir crea ~/.memwallet si no existe (idempotente).

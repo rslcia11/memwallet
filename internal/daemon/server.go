@@ -36,15 +36,18 @@ const DefaultAddr = "127.0.0.1:4141"
 //     el daemon NO importa redact, solo consume el Service).
 //   - Scanner es el seam #3 (T-9, D6): *claude.Scanner compuesto en la
 //     root (cmd/), consumido solo por POST /v1/sync/claude (REQ-C).
+//   - OpencodeScanner (ADR-0016) es el homólogo para opencode.db: *opencode.
+//     Scanner compuesto en la root, consumido solo por POST /v1/sync/opencode.
 type Deps struct {
-	Store    Store           // Migrate al arrancar, Ping para health, Close
-	Sessions SessionRepo     // RF-4/RF-5: CreateSession, SessionByID, CloseSession
-	Requests RequestRepo     // RF-1: AddRequest
-	Projects ProjectRepo     // RF-4: resolución de proyecto sin sesión
-	Stats    StatsRepo       // RF-11: Stats
-	Pricer   wallet.Pricer   // RF-2: cálculo de costo + cache_hit
-	Memory   *memory.Service // RF-5/RF-6/RF-12: notas redactadas, reinyección
-	Scanner  ClaudeScanner   // REQ-C (T-9): backfill manual de transcripts
+	Store           Store           // Migrate al arrancar, Ping para health, Close
+	Sessions        SessionRepo     // RF-4/RF-5: CreateSession, SessionByID, CloseSession
+	Requests        RequestRepo     // RF-1: AddRequest
+	Projects        ProjectRepo     // RF-4: resolución de proyecto sin sesión
+	Stats           StatsRepo       // RF-11: Stats
+	Pricer          wallet.Pricer   // RF-2: cálculo de costo + cache_hit
+	Memory          *memory.Service // RF-5/RF-6/RF-12: notas redactadas, reinyección
+	Scanner         ClaudeScanner   // REQ-C (T-9): backfill manual de transcripts de CC
+	OpencodeScanner OpencodeScanner // ADR-0016: backfill manual/periódico de opencode.db
 }
 
 // Server es el daemon HTTP loopback /v1 (RF-7). El router es un
@@ -64,8 +67,8 @@ type Server struct {
 func New(deps Deps) *Server {
 	if deps.Store == nil || deps.Sessions == nil || deps.Requests == nil ||
 		deps.Projects == nil || deps.Stats == nil || deps.Pricer == nil || deps.Memory == nil ||
-		deps.Scanner == nil {
-		panic("daemon: Deps incompletas — Store/Sessions/Requests/Projects/Stats/Pricer/Memory/Scanner son requeridos")
+		deps.Scanner == nil || deps.OpencodeScanner == nil {
+		panic("daemon: Deps incompletas — Store/Sessions/Requests/Projects/Stats/Pricer/Memory/Scanner/OpencodeScanner son requeridos")
 	}
 	s := &Server{deps: deps, mux: http.NewServeMux()}
 	s.routes()

@@ -245,6 +245,68 @@ func TestClaudeProjectsPathFor(t *testing.T) {
 	}
 }
 
+// TestOpencodeDBPathFor verifica la resolución de
+// ~/.local/share/opencode/opencode.db (ADR-0016): %USERPROFILE% en Windows,
+// $HOME en Unix/WSL — verificado empíricamente que OpenCode usa esa ruta
+// XDG-style en ambas plataformas, no %APPDATA%. Con override
+// MEMWALLET_OPENCODE_DB. Mismo patrón que ClaudeProjectsPath.
+func TestOpencodeDBPathFor(t *testing.T) {
+	tests := []struct {
+		name   string
+		goos   string
+		env    map[string]string
+		want   string
+		hasErr bool
+	}{
+		{
+			name: "windows usa USERPROFILE",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\founder`},
+			want: filepath.Join(`C:\Users\founder`, ".local", "share", "opencode", "opencode.db"),
+		},
+		{
+			name: "unix usa HOME",
+			goos: "linux",
+			env:  map[string]string{"HOME": "/home/founder"},
+			want: filepath.Join("/home/founder", ".local", "share", "opencode", "opencode.db"),
+		},
+		{
+			name: "override MEMWALLET_OPENCODE_DB",
+			goos: "windows",
+			env:  map[string]string{"USERPROFILE": `C:\Users\ignored`, "MEMWALLET_OPENCODE_DB": `D:\custom\opencode.db`},
+			want: `D:\custom\opencode.db`,
+		},
+		{
+			name: "sin home cae al fallback sin error",
+			goos: "windows",
+			env:  map[string]string{},
+			// El fallback es os.UserHomeDir(): no podemos forzar su valor,
+			// solo verificamos que no haya error y devuelva algo no vacío.
+			want:   "",
+			hasErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := func(k string) string { return tt.env[k] }
+			got, err := opencodeDBPathFor(tt.goos, getenv)
+			if (err != nil) != tt.hasErr {
+				t.Fatalf("opencodeDBPathFor() error = %v, wantErr %v", err, tt.hasErr)
+			}
+			if tt.want == "" {
+				if got == "" {
+					t.Fatal("opencodeDBPathFor() devolvió vacío, queríamos fallback no vacío")
+				}
+				return
+			}
+			if got != tt.want {
+				t.Errorf("opencodeDBPathFor(%s) = %q, want %q", tt.goos, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestClaudeProjectsPathReal sanity check: ClaudeProjectsPath() real no
 // falla en la plataforma actual.
 func TestClaudeProjectsPathReal(t *testing.T) {

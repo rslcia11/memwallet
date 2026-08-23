@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"memwallet/internal/claude"
+	"memwallet/internal/opencode"
 	"memwallet/internal/store"
 )
 
@@ -74,4 +75,12 @@ type Store interface {
 // claude directamente (mismo patrón que wallet.Pricer).
 type ClaudeScanner interface {
 	Run(ctx context.Context, opts claude.ScanOptions) (claude.ScanResult, error)
+}
+
+// OpencodeScanner es el seam del backfill de opencode.db (ADR-0016): la
+// implementa *opencode.Scanner (composición root en cmd/ y en los helpers
+// de test). El daemon solo la consume en POST /v1/sync/opencode; NUNCA
+// toca opencode.db directamente (mismo patrón que ClaudeScanner).
+type OpencodeScanner interface {
+	Run(ctx context.Context, opts opencode.ScanOptions) (opencode.ScanResult, error)
 }
