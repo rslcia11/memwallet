@@ -54,6 +54,11 @@ func TestPricerPrice(t *testing.T) {
 			usage:   Usage{Input: -5, Output: 0, Cached: 0},
 			wantErr: true,
 		},
+		{
+			name:    "cache_write negativo es error",
+			usage:   Usage{Input: 5, Output: 0, Cached: 0, CacheWrite: -3},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -259,5 +264,83 @@ func TestPricerModelExpiradoSingleEntry(t *testing.T) {
 	_, err = p.Price("claude-sonnet-5", Usage{Input: 1_000_000})
 	if !errors.Is(err, ErrNoRate) {
 		t.Errorf("Price() error = %v, want ErrNoRate (intro expirada → cost_usd NULL)", err)
+	}
+}
+
+// TestPricerCacheWrite cubre la tarificación separada de cache write
+// (Bug 2): las escrituras se cobran a CacheWriteRate() y NO entran en el
+// bucket Cached (evita la subfacturación ~10-30x del path Anthropic).
+func TestPricerCacheWrite(t *testing.T) {
+	defP, err := LoadDefaultPricing()
+	if err != nil {
+		t.Fatalf("LoadDefaultPricing() error = %v", err)
+	}
+	fakeP := parseTestPricing(t, fakePricingYAML) // fake-model: cache_write null
+
+	tests := []struct {
+		name         string
+		pricer       *DefaultPricer
+		modelID      string
+		usage        Usage
+		wantUSD      float64
+		wantCacheHit bool
+	}{
+		{
+			// claude-opus-4-8 del default: input $5, cache_read $0.50,
+			// cache_write (write-5m) $6.25, output $25 — por 1M.
+			// uncached 50k*5 + cached 900k*0.50 + write 50k*6.25 + out 100k*25
+			name:    "anthropic: writes cobrados a cache_write_rate",
+			pricer:  NewPricer(defP),
+			modelID: "claude-opus-4-8",
+			usage:   Usage{Input: 1_000_000, Output: 100_000, Cached: 900_000, CacheWrite: 50_000},
+			wantUSD: 0.25 + 0.45 + 0.3125 + 2.50,
+			// CacheHit = reads > 0 (writes NO cuentan como cache hit).
+			wantCacheHit: true,
+		},
+		{
+			// fake-model: cache_write_per_mtok null → gratis (0).
+			// uncached 500k*2 + write 500k*0 + output 0 = 1.00.
+			name:    "cache_write null → gratis (0)",
+			pricer:  NewPricer(fakeP),
+			modelID: "fake-model",
+			usage:   Usage{Input: 1_000_000, Cached: 0, CacheWrite: 500_000},
+			wantUSD: 1.00,
+		},
+		{
+			// Edge datos inconsistentes: cached + writes > input → el
+			// remanente se clampa a 0 (sin crash ni costo negativo).
+			// fake-model cache_read $0.50: solo se cobran los reads.
+			name:    "edge uncached<0 → clamp a 0",
+			pricer:  NewPricer(fakeP),
+			modelID: "fake-model",
+			usage:   Usage{Input: 100, Cached: 100, CacheWrite: 50},
+			wantUSD: 100.0 / million * 0.50,
+			// reads = 100 > 0 → cache hit (las writes no suman, pero no
+			// lo quitan: hay reads reales).
+			wantCacheHit: true,
+		},
+		{
+			// CacheWrite sin Cached (solo escrituras) NO es cache hit.
+			name:    "solo writes no es cache hit",
+			pricer:  NewPricer(fakeP),
+			modelID: "fake-model",
+			usage:   Usage{Input: 1_000_000, Cached: 0, CacheWrite: 100_000},
+			wantUSD: 900_000.0 / million * 2.00,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.pricer.Price(tt.modelID, tt.usage)
+			if err != nil {
+				t.Fatalf("Price() error = %v", err)
+			}
+			if math.Abs(got.USD-tt.wantUSD) > 1e-9 {
+				t.Errorf("Price().USD = %v, want %v", got.USD, tt.wantUSD)
+			}
+			if got.CacheHit != tt.wantCacheHit {
+				t.Errorf("Price().CacheHit = %v, want %v", got.CacheHit, tt.wantCacheHit)
+			}
+		})
 	}
 }

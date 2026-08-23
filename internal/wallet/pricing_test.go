@@ -132,6 +132,38 @@ models:
 	}
 }
 
+// TestCacheWriteRate verifica la semántica nullable del cache write
+// (Bug 2): null → 0 (gratis/automático), con valor → el valor. A
+// diferencia de CacheReadRate NO hay fallback a input: null significa
+// gratis, no "precio de input".
+func TestCacheWriteRate(t *testing.T) {
+	null := parseTestPricing(t, `
+version: 1
+models:
+  - id: m1
+    provider: anthropic
+    input_per_mtok: 3.00
+    output_per_mtok: 15.00
+`)
+	if got := null.Models[0].CacheWriteRate(); got != 0 {
+		t.Errorf("CacheWriteRate() null = %v, want 0 (gratis/automático)", got)
+	}
+
+	withRate := parseTestPricing(t, `
+version: 1
+models:
+  - id: m1
+    provider: anthropic
+    input_per_mtok: 3.00
+    output_per_mtok: 15.00
+    cache_read_per_mtok: 0.30
+    cache_write_per_mtok: 6.25
+`)
+	if got := withRate.Models[0].CacheWriteRate(); got != 6.25 {
+		t.Errorf("CacheWriteRate() = %v, want 6.25", got)
+	}
+}
+
 // TestParsePricingDateWindow verifica date_effective/date_expires y la
 // regla de IDs únicos por ventana: dos entradas del mismo id son válidas
 // si las ventanas no se solapan (intro pricing → tarifa regular).

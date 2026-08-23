@@ -41,9 +41,10 @@ func (anthropicNormalizer) Normalize(pu ProviderUsage) (Usage, error) {
 	}
 	total := pu.InputTokens + pu.CacheReadInputTokens + pu.CacheCreationInputTokens
 	return Usage{
-		Input:  total,
-		Output: pu.OutputTokens,
-		Cached: pu.CacheReadInputTokens + pu.CacheCreationInputTokens,
+		Input:      total,
+		Output:     pu.OutputTokens,
+		Cached:     pu.CacheReadInputTokens,
+		CacheWrite: pu.CacheCreationInputTokens,
 	}, nil
 }
 
@@ -62,9 +63,10 @@ func (openaiNormalizer) Normalize(pu ProviderUsage) (Usage, error) {
 		cached = pu.PromptTokens
 	}
 	return Usage{
-		Input:  pu.PromptTokens,
-		Output: pu.OutputTokens,
-		Cached: cached,
+		Input:      pu.PromptTokens,
+		Output:     pu.OutputTokens,
+		Cached:     cached,
+		CacheWrite: 0, // OpenAI-compatible: sin tarifa/uso de cache write
 	}, nil
 }
 

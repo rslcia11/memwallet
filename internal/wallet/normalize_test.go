@@ -20,7 +20,14 @@ func TestNormalizerAnthropic(t *testing.T) {
 		{
 			name: "suma los tres campos de entrada",
 			pu:   ProviderUsage{InputTokens: 1000, CacheReadInputTokens: 8000, CacheCreationInputTokens: 1000, OutputTokens: 200},
-			want: Usage{Input: 10000, Output: 200, Cached: 9000},
+			// Cached = SOLO reads (8000); CacheWrite = writes (1000);
+			// Input = total inclusive (remanente + reads + writes).
+			want: Usage{Input: 10000, Output: 200, Cached: 8000, CacheWrite: 1000},
+		},
+		{
+			name: "cache creation va a CacheWrite, Cached queda solo reads",
+			pu:   ProviderUsage{InputTokens: 100, CacheCreationInputTokens: 300, OutputTokens: 10},
+			want: Usage{Input: 400, Output: 10, Cached: 0, CacheWrite: 300},
 		},
 		{
 			name: "sin cacheado",
@@ -28,7 +35,7 @@ func TestNormalizerAnthropic(t *testing.T) {
 			want: Usage{Input: 500, Output: 50, Cached: 0},
 		},
 		{
-			name: "todo cacheado",
+			name: "todo cacheado (reads)",
 			pu:   ProviderUsage{CacheReadInputTokens: 7000, OutputTokens: 30},
 			want: Usage{Input: 7000, Output: 30, Cached: 7000},
 		},
@@ -68,6 +75,11 @@ func TestNormalizerOpenAI(t *testing.T) {
 			name: "sin cacheado",
 			pu:   ProviderUsage{PromptTokens: 500, OutputTokens: 50},
 			want: Usage{Input: 500, Output: 50, Cached: 0},
+		},
+		{
+			name: "cache creation ignorada (openai sin tarifa/uso de cache write)",
+			pu:   ProviderUsage{PromptTokens: 10000, CachedTokens: 9000, CacheCreationInputTokens: 500, OutputTokens: 200},
+			want: Usage{Input: 10000, Output: 200, Cached: 9000, CacheWrite: 0},
 		},
 		{
 			name: "cached>prompt inconsistente: se recorta (clamp, sin crash)",

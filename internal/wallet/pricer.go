@@ -5,14 +5,19 @@ import (
 	"time"
 )
 
-// Usage es el uso NORMALIZADO de un request (design §4): Cached es el
-// subconjunto de Input ya en caché (se cobra a tarifa de cache read).
-// La normalización desde el uso crudo del provider vive en los adapters
+// Usage es el uso NORMALIZADO de un request (design §4). Input es el total
+// de entrada INCLUSIVE (remanente + cache read + cache write, contrato del
+// daemon); Cached es el subconjunto de Input leído de caché (se cobra a
+// tarifa de cache read) y CacheWrite es el subconjunto escrito a caché
+// (cache creation Anthropic, se cobra a CacheWriteRate — Bug 2: las
+// escrituras NO entran en Cached, se subfacturaban ~10-30x). La
+// normalización desde el uso crudo del provider vive en los adapters
 // (normalize.go, gotcha Q2).
 type Usage struct {
-	Input  int
-	Output int
-	Cached int
+	Input      int
+	Output     int
+	Cached     int // subconjunto de Input: leído de caché
+	CacheWrite int // subconjunto de Input: escrito a caché (Anthropic)
 }
 
 // Cost es el resultado del cálculo (design §4). USD es el costo en la
@@ -53,16 +58,19 @@ var _ Pricer = (*DefaultPricer)(nil)
 
 // Price implementa el cálculo de ES-10:
 //
-//	cost = (input-cached)/1e6 * input_per_mtok
+//	cost = (input-cached-cache_write)/1e6 * input_per_mtok
 //	     + cached/1e6 * cache_read_per_mtok
+//	     + cache_write/1e6 * cache_write_per_mtok
 //	     + output/1e6 * output_per_mtok
-//	cache_hit = cached > 0
+//	cache_hit = cached > 0   (reads; las writes NO son cache hit)
 //
 // Edge documentado: cached > input → se cobra como cache completo (el
 // input entero a tarifa de cache read; el excedente se ignora — datos
-// inconsistentes del provider, sin crash y sin sobrecobro).
+// inconsistentes del provider, sin crash y sin sobrecobro). uncached < 0
+// (cached + writes > input) → se clampa a 0: defensa por datos
+// inconsistentes, sin costo negativo.
 func (p *DefaultPricer) Price(modelID string, u Usage) (Cost, error) {
-	if u.Input < 0 || u.Output < 0 || u.Cached < 0 {
+	if u.Input < 0 || u.Output < 0 || u.Cached < 0 || u.CacheWrite < 0 {
 		return Cost{}, fmt.Errorf("wallet: usage negativo para %q: %+v", modelID, u)
 	}
 	m, ok := p.activeModel(modelID)
@@ -109,9 +117,13 @@ func (p *DefaultPricer) price(m Model, u Usage) Cost {
 	if cached > u.Input {
 		cached = u.Input // edge: cache completo
 	}
-	uncached := u.Input - cached
+	uncached := u.Input - cached - u.CacheWrite
+	if uncached < 0 {
+		uncached = 0 // edge: datos inconsistentes (cached + writes > input)
+	}
 	usd := float64(uncached)/million*m.InputPerMtok +
 		float64(cached)/million*m.CacheReadRate() +
+		float64(u.CacheWrite)/million*m.CacheWriteRate() +
 		float64(u.Output)/million*m.OutputPerMtok
 	return Cost{USD: usd, CacheHit: u.Cached > 0}
 }

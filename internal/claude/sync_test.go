@@ -57,8 +57,10 @@ func (f *fakeRequestRepo) AddRequest(_ context.Context, p store.AddRequestParams
 	return store.Request{ID: int64(len(f.added))}, nil
 }
 
-// fakePricer implementa Pricer: $1/M por token total (input+cached+output);
-// los modelos en noRate devuelven ErrNoRate (fail-soft REQ-14.7).
+// fakePricer implementa Pricer: $1/M por token total (input+cached+output+
+// cache_write); los modelos en noRate devuelven ErrNoRate (fail-soft
+// REQ-14.7). El cache write entra en la cuenta: las escrituras también se
+// facturan (Bug 2).
 type fakePricer struct {
 	noRate map[string]bool
 }
@@ -68,7 +70,7 @@ func (f *fakePricer) Price(modelID string, u wallet.Usage) (wallet.Cost, error) 
 		return wallet.Cost{}, wallet.ErrNoRate
 	}
 	return wallet.Cost{
-		USD:      float64(u.Input+u.Output+u.Cached) / 1e6,
+		USD:      float64(u.Input+u.Output+u.Cached+u.CacheWrite) / 1e6,
 		CacheHit: u.Cached > 0,
 	}, nil
 }
@@ -106,7 +108,8 @@ func TestSyncSessionRequisitos(t *testing.T) {
 	t.Run("sesión CC real → 1 sesión + requests normalizados", func(t *testing.T) {
 		path := writeTranscript(t, "sess-1.jsonl", []string{
 			// input=100, cache_read=40, cache_creation=10, output=20
-			// → anthropic: input=150, cached=50, output=20 (REQ-14.2)
+			// → anthropic: input=150, cached=40 (SOLO reads), cache_write=10
+			// (writes), output=20 (REQ-14.2, Bug 2: writes NO van a Cached)
 			assistantLine("claude-opus-4-8", 100, 40, 10, 20, "req-1", "msg-1"),
 			assistantLine("claude-opus-4-8", 200, 0, 0, 5, "req-2", "msg-2"),
 		})
@@ -152,8 +155,8 @@ func TestSyncSessionRequisitos(t *testing.T) {
 		if r1.InputTokens != 150 {
 			t.Errorf("request[0].InputTokens = %d, want 150 (total inclusive)", r1.InputTokens)
 		}
-		if r1.CachedTokens != 50 {
-			t.Errorf("request[0].CachedTokens = %d, want 50", r1.CachedTokens)
+		if r1.CachedTokens != 40 {
+			t.Errorf("request[0].CachedTokens = %d, want 40 (solo cache reads; writes aparte)", r1.CachedTokens)
 		}
 		if r1.OutputTokens != 20 {
 			t.Errorf("request[0].OutputTokens = %d, want 20", r1.OutputTokens)
@@ -164,7 +167,8 @@ func TestSyncSessionRequisitos(t *testing.T) {
 		if r1.CostUSD == nil {
 			t.Fatal("request[0].CostUSD = nil, want costo calculado")
 		}
-		want := round6(float64(150+50+20) / 1e6)
+		// fakePricer: $1/M por token total; el write (10) se factura igual.
+		want := round6(float64(150+40+10+20) / 1e6)
 		if *r1.CostUSD != want {
 			t.Errorf("request[0].CostUSD = %v, want %v", *r1.CostUSD, want)
 		}

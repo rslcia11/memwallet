@@ -98,6 +98,19 @@ func (m Model) CacheReadRate() float64 {
 	return m.InputPerMtok
 }
 
+// CacheWriteRate devuelve la tarifa de escritura a caché (cache creation,
+// Anthropic). null → 0: gratuito/automático (semántica del schema:
+// "null = gratuito/automático; 0 ES ILEGAL"). A diferencia de CacheReadRate
+// NO hay fallback a input: null significa gratis, no "precio de input".
+// v0.1 usa la variante write-5m (el parser de transcript de CC reporta
+// cache_creation como un solo int sin breakdown 5m/1h).
+func (m Model) CacheWriteRate() float64 {
+	if m.CacheWritePerMtok != nil {
+		return *m.CacheWritePerMtok
+	}
+	return 0
+}
+
 // ResolvedCurrency devuelve la moneda efectiva del modelo: el override
 // del modelo si existe, si no la canónica del documento (ADR-0005).
 func (m Model) ResolvedCurrency(p Pricing) string {

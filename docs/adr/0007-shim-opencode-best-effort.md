@@ -108,3 +108,68 @@ shim solo toma efecto al reiniciar opencode; hasta entonces los requests del
 shim viejo siguen llegando invertidos (el backfill es idempotente y puede
 re-ejecutarse). La defensa del daemon se activa cuando el daemon se
 reconstruya y reinicie.
+
+## Addendum 2026-08-11 — output NUNCA suma reasoning (double-count kimi-k3)
+
+**CORRIGE la fórmula de `output_tokens` de la sección "Descubrimiento de
+apply" (y su addendum anterior): la suma `tokens.output + tokens.reasoning`
+era un bug de doble conteo para modelos OpenAI-compatible.**
+
+### Contexto
+
+AC-1 (Fase 2): primer día de comparación contra el dashboard de Moonshot
+(11/08, 46 requests de kimi-k3). El wallet decía $4.9193; el dashboard
+$4.4616 (+10.2% de sobrecobro). La fórmula del dashboard se reproduce AL
+CENTAVO usando solo `completion_tokens`: `uncached×$3 + cached×$0.30 +
+raw_output×$15` por 1M.
+
+Causa raíz: el shim enviaba `output_tokens = Δ (tokens.output +
+tokens.reasoning)`. Para kimi-k3 (protocolo OpenAI-compatible) opencode
+reporta `output` y `reasoning` como campos separados y NO-cero (evidencia
+raw en `~/.local/share/opencode/opencode.db`, tabla message: output=74 /
+reasoning=37, output=223 / 99, output=240 / 88), pero `output` YA es
+inclusive del reasoning → sumarlos duplicaba.
+
+### Semántica verificada (fuentes oficiales + research SOTA, 11/08)
+
+- **Ningún proveedor directo factura el reasoning aparte** — todos lo
+  facturan como output.
+- **OpenAI-compatible (kimi-k3/Moonshot)**: `completion_tokens` es el total
+  facturado; `reasoning_content` "counts toward your input/output token
+  quota" pero queda DENTRO de `completion_tokens` (docs Kimi/Moonshot).
+- **Anthropic** (SDK typescript, vía Context7): "`output_tokens` remains the
+  inclusive, authoritative total used for billing"; `output_tokens_details`
+  es solo descomposición read-only para observabilidad. En opencode el
+  `reasoning` queda `undefined` para Anthropic.
+- **`tokens.reasoning` de opencode es un ESTIMADO del stream
+  `reasoning_content`, no un contador de billing.** Guardarlo como dato de
+  observabilidad (UX/reportes), NUNCA sumarlo al costo.
+- **opencode v1 tiene el bug conocido #17566**: para OpenAI-compatible
+  dobla-cuenta el reasoning (output ya lo incluye y encima suma
+  `reasoning×outputRate`). Nuestro shim lo reprodujo fielmente. La nueva
+  arq. de opencode separa `visibleOutputTokens` (output−reasoning) de
+  `reasoningTokens`.
+
+### Decisión
+
+- `reportTokens` envía `output_tokens = Δ tokens.output` (SIN sumar
+  `tokens.reasoning`), para TODOS los providers.
+- La NOTA DE TOKENS del shim se reescribe con la semántica correcta por
+  provider (OpenAI-compatible inclusive / Anthropic combinado / reasoning =
+  observabilidad).
+- No hay contrapartida en el daemon: el contrato `/v1` siempre recibió
+  output como "output facturado"; el bug estaba solo en el shim.
+
+### Riesgo vigente (upgrades)
+
+El bug #17566 muestra que la semántica de tokens de opencode cambió y puede
+volver a cambiar (v1: output inclusive + reasoning aparte; nueva arq.:
+visibleOutputTokens = output − reasoning). **Reverificar esta NOTA en cada
+upgrade de opencode** y, si la nueva arq. separa de nuevo los campos,
+validar contra el bill del provider (AC-1) antes de asumir semántica.
+
+El fix del shim solo toma efecto al rebuildear el binario y redeployar
+`~/.config/opencode/plugins/memwallet-shim.js`; los requests del shim viejo
+seguirán sobrecobrando hasta entonces. El backfill de los 46 requests del
+11/08 (sesiones #55-58) es posible con exactitud desde opencode.db — decisión
+del founder, no incluida en este ADR.
