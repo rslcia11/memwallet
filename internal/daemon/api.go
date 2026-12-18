@@ -7,13 +7,20 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"memwallet/internal/claude"
+	"memwallet/internal/extractor"
+	"memwallet/internal/friction"
+	"memwallet/internal/llm"
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/store"
+	"memwallet/internal/syncgit"
 	"memwallet/internal/wallet"
 )
 
@@ -43,6 +50,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /v1/sprints/{id}/close", s.handleCloseSprint)
 	m.HandleFunc("GET /v1/sprints/{id}/report", s.handleSprintReport)
 	m.HandleFunc("GET /v1/memories/search", s.handleSearchMemories)
+	m.HandleFunc("POST /v1/episodes/analyze", s.handleAnalyzeEpisodes)
+	m.HandleFunc("GET /v1/episodes", s.handleListEpisodes)
+	m.HandleFunc("POST /v1/memories/{id}/invalidate", s.handleInvalidateMemory)
+	m.HandleFunc("GET /v1/memories/{id}/history", s.handleMemoryHistory)
+	m.HandleFunc("POST /v1/memories/export", s.handleExportMemories)
+	m.HandleFunc("POST /v1/memories/import", s.handleImportMemories)
 }
 
 // --- DTOs del contrato (design §3, addendum Q1) ----------------------------
@@ -627,7 +640,7 @@ func (s *Server) handleSaveMemory(w http.ResponseWriter, r *http.Request) {
 	if mScope == "" {
 		mScope = "session"
 	}
-	m, err := s.deps.Memory.SaveMemory(r.Context(), store.SaveMemoryParams{
+	res, err := s.deps.Memory.SaveMemoryAndResolve(r.Context(), store.SaveMemoryParams{
 		ProjectID: project.ID,
 		Type:      mType,
 		Scope:     mScope,
@@ -640,8 +653,8 @@ func (s *Server) handleSaveMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, SaveMemoryResponse{
-		MemoryID:        m.ID,
-		ContentRedacted: m.Content,
+		MemoryID:        res.Memory.ID,
+		ContentRedacted: res.Memory.Content,
 	})
 }
 
@@ -1180,5 +1193,449 @@ func sprintReportResponse(rep store.SprintReport) SprintReportResponse {
 		PromotedCount:            rep.PromotedCount,
 		ArchivedCount:            rep.ArchivedCount,
 		ActiveMemoriesCount:      rep.ActiveMemoriesCount,
+	}
+}
+
+// --- DTOs y handlers de Fase 3B: Fricción, Contradicciones y Team Sync (ADR-0020) ---
+
+// AnalyzeEpisodesRequest parametriza POST /v1/episodes/analyze.
+type AnalyzeEpisodesRequest struct {
+	ProjectName    string               `json:"project_name"`
+	RootPath       string               `json:"root_path"`
+	TranscriptPath string               `json:"transcript_path,omitempty"`
+	Events         []friction.ToolEvent `json:"events,omitempty"`
+	AutoExtract    bool                 `json:"auto_extract,omitempty"`
+	SessionID      *int64               `json:"session_id,omitempty"`
+	TranscriptTail string               `json:"transcript_tail,omitempty"`
+}
+
+// EpisodeView proyecta un store.Episode en la API /v1.
+type EpisodeView struct {
+	ID          int64             `json:"id"`
+	ProjectID   int64             `json:"project_id"`
+	SessionID   *int64            `json:"session_id,omitempty"`
+	SprintID    *int64            `json:"sprint_id,omitempty"`
+	Kind        string            `json:"kind"`
+	Severity    string            `json:"severity"`
+	Summary     string            `json:"summary"`
+	SignalCount int               `json:"signal_count"`
+	Signals     []friction.Signal `json:"signals"`
+	Resolved    bool              `json:"resolved"`
+	CreatedAt   time.Time         `json:"created_at"`
+}
+
+// AnalyzeEpisodesResponse es la respuesta de POST /v1/episodes/analyze.
+type AnalyzeEpisodesResponse struct {
+	Detected       bool         `json:"detected"`
+	Episode        *EpisodeView `json:"episode,omitempty"`
+	Extracted      []MemoryView `json:"extracted,omitempty"`
+	UsedLLM        bool         `json:"used_llm"`
+	RedactionHits  int          `json:"redaction_hits"`
+	FallbackReason string       `json:"fallback_reason,omitempty"`
+}
+
+// ListEpisodesResponse es la respuesta de GET /v1/episodes.
+type ListEpisodesResponse struct {
+	Episodes []EpisodeView `json:"episodes"`
+	Total    int           `json:"total"`
+}
+
+// InvalidateMemoryRequest parametriza POST /v1/memories/{id}/invalidate.
+type InvalidateMemoryRequest struct {
+	SupersededByID int64  `json:"superseded_by_id"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+// InvalidateMemoryResponse es la respuesta de POST /v1/memories/{id}/invalidate.
+type InvalidateMemoryResponse struct {
+	InvalidatedID  int64  `json:"invalidated_id"`
+	SupersededByID int64  `json:"superseded_by_id"`
+	Status         string `json:"status"`
+}
+
+// MemoryHistoryItem proyecta cada entrada de la cadena evolutiva de memorias.
+type MemoryHistoryItem struct {
+	ID            int64      `json:"id"`
+	ProjectID     int64      `json:"project_id"`
+	SessionID     *int64     `json:"session_id,omitempty"`
+	Type          string     `json:"type"`
+	Scope         string     `json:"scope"`
+	Source        string     `json:"source"`
+	Content       string     `json:"content"`
+	Tags          []string   `json:"tags"`
+	CreatedAt     time.Time  `json:"created_at"`
+	InvalidatedAt *time.Time `json:"invalidated_at,omitempty"`
+	InvalidatedBy *int64     `json:"invalidated_by,omitempty"`
+}
+
+// MemoryHistoryResponse es la respuesta de GET /v1/memories/{id}/history.
+type MemoryHistoryResponse struct {
+	MemoryID int64               `json:"memory_id"`
+	History  []MemoryHistoryItem `json:"history"`
+	Total    int                 `json:"total"`
+}
+
+// TeamSyncRequest parametriza POST /v1/memories/export y POST /v1/memories/import.
+type TeamSyncRequest struct {
+	ProjectName string `json:"project_name"`
+	RootPath    string `json:"root_path"`
+	FilePath    string `json:"file_path,omitempty"`
+}
+
+// ExportMemoriesResponse es la respuesta de POST /v1/memories/export.
+type ExportMemoriesResponse struct {
+	Path          string `json:"path"`
+	Exported      int    `json:"exported"`
+	Skipped       int    `json:"skipped"`
+	RedactionHits int    `json:"redaction_hits"`
+}
+
+// ImportMemoriesResponse es la respuesta de POST /v1/memories/import.
+type ImportMemoriesResponse struct {
+	Path          string `json:"path"`
+	Imported      int    `json:"imported"`
+	Skipped       int    `json:"skipped"`
+	Invalid       int    `json:"invalid"`
+	RedactionHits int    `json:"redaction_hits"`
+}
+
+func (s *Server) requireEpisodes(w http.ResponseWriter) bool {
+	if s.deps.Episodes == nil {
+		writeErrorf(w, http.StatusServiceUnavailable, "unavailable", "servicio de episodios no configurado")
+		return false
+	}
+	return true
+}
+
+func (s *Server) resolveProjectForSync(ctx context.Context, projectName, rootPath string, allowUpsert bool) (store.Project, error) {
+	rootPath = strings.TrimSpace(rootPath)
+	projectName = strings.TrimSpace(projectName)
+	switch {
+	case rootPath != "":
+		if allowUpsert {
+			if projectName == "" {
+				projectName = filepath.Base(rootPath)
+			}
+			return s.deps.Projects.UpsertProject(ctx, projectName, rootPath)
+		}
+		return s.deps.Projects.ProjectByRootPath(ctx, rootPath)
+	case projectName != "":
+		return s.deps.Projects.ProjectByName(ctx, projectName)
+	default:
+		return store.Project{}, fmt.Errorf("%w: project_name o root_path son requeridos", store.ErrInvalid)
+	}
+}
+
+func (s *Server) handleAnalyzeEpisodes(w http.ResponseWriter, r *http.Request) {
+	if !s.requireEpisodes(w) {
+		return
+	}
+	var req AnalyzeEpisodesRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	project, err := s.resolveProjectForSync(r.Context(), req.ProjectName, req.RootPath, true)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	events := req.Events
+	if len(events) == 0 && strings.TrimSpace(req.TranscriptPath) != "" {
+		f, err := os.Open(req.TranscriptPath)
+		if err != nil {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "no se pudo abrir transcript %q: %v", req.TranscriptPath, err)
+			return
+		}
+		defer func() { _ = f.Close() }()
+		parsed, err := claude.ParseToolEvents(f)
+		if err != nil {
+			writeErrorf(w, http.StatusUnprocessableEntity, "unprocessable", "error parseando transcript: %v", err)
+			return
+		}
+		events = parsed
+	}
+
+	ep := friction.New(friction.DefaultConfig()).Analyze(events)
+	if !ep.Detected {
+		writeJSON(w, http.StatusOK, AnalyzeEpisodesResponse{Detected: false})
+		return
+	}
+
+	sigBytes, err := json.Marshal(ep.Signals)
+	if err != nil {
+		writeErrorf(w, http.StatusInternalServerError, "internal", "marshal signals: %v", err)
+		return
+	}
+	savedEp, err := s.deps.Episodes.SaveEpisode(r.Context(), store.SaveEpisodeParams{
+		ProjectID:   project.ID,
+		SessionID:   req.SessionID,
+		Kind:        ep.Kind,
+		Severity:    ep.Severity,
+		Summary:     ep.Summary,
+		SignalCount: ep.SignalCount,
+		SignalsJSON: string(sigBytes),
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	view := episodeToView(savedEp, ep.Signals)
+	out := AnalyzeEpisodesResponse{
+		Detected: true,
+		Episode:  &view,
+	}
+
+	if req.AutoExtract {
+		extSvc := s.deps.Extractor
+		if extSvc == nil {
+			extSvc = extractor.New(llm.NoopClient{})
+		}
+		extRes, err := extSvc.Extract(r.Context(), extractor.Input{
+			ProjectID:      project.ID,
+			Episode:        ep,
+			TranscriptTail: req.TranscriptTail,
+		})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		out.UsedLLM = extRes.UsedLLM
+		out.RedactionHits = extRes.RedactionHits
+		out.FallbackReason = extRes.FallbackReason
+		for _, cand := range extRes.Memories {
+			res, sErr := s.deps.Memory.SaveMemoryAndResolve(r.Context(), store.SaveMemoryParams{
+				ProjectID:  project.ID,
+				SessionID:  req.SessionID,
+				EpisodeID:  &savedEp.ID,
+				Type:       cand.Type,
+				Scope:      cand.Scope,
+				Source:     "manual",
+				Content:    cand.Content,
+				Tags:       cand.Tags,
+				Confidence: cand.Confidence,
+			})
+			if sErr != nil {
+				writeError(w, sErr)
+				return
+			}
+			out.Extracted = append(out.Extracted, memoryToView(res.Memory))
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, out)
+}
+
+func (s *Server) handleListEpisodes(w http.ResponseWriter, r *http.Request) {
+	if !s.requireEpisodes(w) {
+		return
+	}
+	q := r.URL.Query()
+	rawPID := q.Get("project_id")
+	if rawPID == "" {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "project_id es requerido")
+		return
+	}
+	pid, err := strconv.ParseInt(rawPID, 10, 64)
+	if err != nil || pid <= 0 {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "project_id inválido: %q", rawPID)
+		return
+	}
+	if _, err := s.deps.Projects.ProjectByID(r.Context(), pid); err != nil {
+		writeError(w, err)
+		return
+	}
+	limit := 20
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n <= 0 {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "limit inválido: %q", rawLimit)
+			return
+		}
+		limit = n
+	}
+
+	rows, err := s.deps.Episodes.ListEpisodes(r.Context(), pid, limit)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	views := make([]EpisodeView, 0, len(rows))
+	for _, ep := range rows {
+		var sigs []friction.Signal
+		if ep.SignalsJSON != "" {
+			_ = json.Unmarshal([]byte(ep.SignalsJSON), &sigs)
+		}
+		views = append(views, episodeToView(ep, sigs))
+	}
+	writeJSON(w, http.StatusOK, ListEpisodesResponse{
+		Episodes: views,
+		Total:    len(views),
+	})
+}
+
+func (s *Server) handleInvalidateMemory(w http.ResponseWriter, r *http.Request) {
+	oldID, err := pathID(r)
+	if err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "%v", err)
+		return
+	}
+	var req InvalidateMemoryRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	if err := s.deps.Memory.Supersede(r.Context(), oldID, req.SupersededByID); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, InvalidateMemoryResponse{
+		InvalidatedID:  oldID,
+		SupersededByID: req.SupersededByID,
+		Status:         "superseded",
+	})
+}
+
+func (s *Server) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "%v", err)
+		return
+	}
+	hist, err := s.deps.Memory.History(r.Context(), id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	items := make([]MemoryHistoryItem, 0, len(hist))
+	for _, m := range hist {
+		tags := m.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		items = append(items, MemoryHistoryItem{
+			ID:            m.ID,
+			ProjectID:     m.ProjectID,
+			SessionID:     m.SessionID,
+			Type:          m.Type,
+			Scope:         m.Scope,
+			Source:        m.Source,
+			Content:       m.Content,
+			Tags:          tags,
+			CreatedAt:     m.CreatedAt,
+			InvalidatedAt: m.InvalidatedAt,
+			InvalidatedBy: m.InvalidatedBy,
+		})
+	}
+	writeJSON(w, http.StatusOK, MemoryHistoryResponse{
+		MemoryID: id,
+		History:  items,
+		Total:    len(items),
+	})
+}
+
+func resolveTeamSyncFilePath(project store.Project, requested string) string {
+	p := strings.TrimSpace(requested)
+	if p == "" {
+		return filepath.Join(project.RootPath, syncgit.DefaultRelativePath)
+	}
+	if !filepath.IsAbs(p) && strings.TrimSpace(project.RootPath) != "" {
+		return filepath.Join(project.RootPath, p)
+	}
+	return p
+}
+
+func (s *Server) handleExportMemories(w http.ResponseWriter, r *http.Request) {
+	var req TeamSyncRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	project, err := s.resolveProjectForSync(r.Context(), req.ProjectName, req.RootPath, false)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	target := resolveTeamSyncFilePath(project, req.FilePath)
+	res, err := syncgit.Export(r.Context(), s.deps.Memory, project.ID, target)
+	if err != nil {
+		writeErrorf(w, http.StatusInternalServerError, "internal", "export: %v", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ExportMemoriesResponse{
+		Path:          res.Path,
+		Exported:      res.Exported,
+		Skipped:       res.Skipped,
+		RedactionHits: res.RedactionHits,
+	})
+}
+
+func (s *Server) handleImportMemories(w http.ResponseWriter, r *http.Request) {
+	var req TeamSyncRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	project, err := s.resolveProjectForSync(r.Context(), req.ProjectName, req.RootPath, true)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	target := resolveTeamSyncFilePath(project, req.FilePath)
+	res, err := syncgit.Import(r.Context(), s.deps.Memory, project.ID, target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeErrorf(w, http.StatusNotFound, "not_found", "archivo %q no existe", target)
+			return
+		}
+		writeErrorf(w, http.StatusUnprocessableEntity, "unprocessable", "import: %v", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ImportMemoriesResponse{
+		Path:          res.Path,
+		Imported:      res.Imported,
+		Skipped:       res.Skipped,
+		Invalid:       res.Invalid,
+		RedactionHits: res.RedactionHits,
+	})
+}
+
+func episodeToView(ep store.Episode, sigs []friction.Signal) EpisodeView {
+	if sigs == nil {
+		sigs = []friction.Signal{}
+	}
+	return EpisodeView{
+		ID:          ep.ID,
+		ProjectID:   ep.ProjectID,
+		SessionID:   ep.SessionID,
+		SprintID:    ep.SprintID,
+		Kind:        ep.Kind,
+		Severity:    ep.Severity,
+		Summary:     ep.Summary,
+		SignalCount: ep.SignalCount,
+		Signals:     sigs,
+		Resolved:    ep.Resolved,
+		CreatedAt:   ep.CreatedAt,
+	}
+}
+
+func memoryToView(m store.Memory) MemoryView {
+	tags := m.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	return MemoryView{
+		ID:            m.ID,
+		ProjectID:     m.ProjectID,
+		SessionID:     m.SessionID,
+		Type:          m.Type,
+		Scope:         m.Scope,
+		Source:        m.Source,
+		Content:       m.Content,
+		Tags:          tags,
+		CreatedAt:     m.CreatedAt,
+		InvalidatedAt: m.InvalidatedAt,
 	}
 }

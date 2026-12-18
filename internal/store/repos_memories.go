@@ -2,14 +2,25 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
 )
+
+// ComputeContentHash calcula el hash SHA-256 hex determinista de una memoria
+// normalizando saltos de línea y espacios extremos para deduplicación multi-OS.
+func ComputeContentHash(memType, scope, content string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(content), "\r\n", "\n")
+	sum := sha256.Sum256([]byte(memType + "\x00" + scope + "\x00" + norm))
+	return hex.EncodeToString(sum[:])
+}
 
 // MemoryRepo implementa SaveMemory, LatestContext y ListMemories.
 type MemoryRepo struct {
@@ -23,13 +34,13 @@ func NewMemoryRepo(db *sql.DB) *MemoryRepo {
 
 // memoryColumns es la proyección canónica de la tabla memories: el orden
 // DEBE coincidir con scanMemory y con todo SELECT que use memoryColumns.
-const memoryColumns = `id, project_id, session_id, sprint_id, type, scope, source, content, ` +
+const memoryColumns = `id, project_id, session_id, sprint_id, episode_id, type, scope, source, content, ` +
 	`tags, snippet, confidence, hits, last_hit_at, vitality, created_at, ` +
-	`invalidated_at, invalidated_by`
+	`invalidated_at, invalidated_by, content_hash`
 
-const memoryColumnsPrefixed = `m.id, m.project_id, m.session_id, m.sprint_id, m.type, m.scope, m.source, m.content, ` +
+const memoryColumnsPrefixed = `m.id, m.project_id, m.session_id, m.sprint_id, m.episode_id, m.type, m.scope, m.source, m.content, ` +
 	`m.tags, m.snippet, m.confidence, m.hits, m.last_hit_at, m.vitality, m.created_at, ` +
-	`m.invalidated_at, m.invalidated_by`
+	`m.invalidated_at, m.invalidated_by, m.content_hash`
 
 // Valores válidos del dominio (los CHECKs de la migración 0001 los
 // refuerzan en la DB; validar acá da errores limpios → 422 en el daemon).
@@ -82,12 +93,17 @@ func (r *MemoryRepo) SaveMemory(ctx context.Context, p SaveMemoryParams) (Memory
 		sprintID = sid
 	}
 
+	contentHash := strings.TrimSpace(p.ContentHash)
+	if contentHash == "" {
+		contentHash = ComputeContentHash(p.Type, p.Scope, p.Content)
+	}
+
 	var m Memory
 	err := r.db.QueryRowContext(ctx, `
-		INSERT INTO memories (project_id, session_id, sprint_id, type, scope, source, content, tags, snippet, confidence, vitality, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		RETURNING id`, p.ProjectID, p.SessionID, sprintID, p.Type, p.Scope, p.Source,
-		p.Content, tagsArg, p.Snippet, confidence, 1.0, encodeTime(now),
+		INSERT INTO memories (project_id, session_id, sprint_id, episode_id, type, scope, source, content, tags, snippet, confidence, vitality, created_at, content_hash)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING id`, p.ProjectID, p.SessionID, sprintID, p.EpisodeID, p.Type, p.Scope, p.Source,
+		p.Content, tagsArg, p.Snippet, confidence, 1.0, encodeTime(now), contentHash,
 	).Scan(&m.ID)
 	if err != nil {
 		return Memory{}, fmt.Errorf("store: insert memoria: %w", err)
@@ -95,6 +111,7 @@ func (r *MemoryRepo) SaveMemory(ctx context.Context, p SaveMemoryParams) (Memory
 	m.ProjectID = p.ProjectID
 	m.SessionID = p.SessionID
 	m.SprintID = sprintID
+	m.EpisodeID = p.EpisodeID
 	m.Type = p.Type
 	m.Scope = p.Scope
 	m.Source = p.Source
@@ -104,6 +121,7 @@ func (r *MemoryRepo) SaveMemory(ctx context.Context, p SaveMemoryParams) (Memory
 	m.Confidence = confidence
 	m.Vitality = 1.0
 	m.CreatedAt = now
+	m.ContentHash = contentHash
 	return m, nil
 }
 
@@ -195,17 +213,19 @@ func scanMemory(sc rowScanner, m *Memory) error {
 	var (
 		sessionID     sql.NullInt64
 		sprintID      sql.NullInt64
+		episodeID     sql.NullInt64
 		tagsRaw       sql.NullString
 		snippet       sql.NullString
 		lastHitAt     sql.NullString
 		invalidatedAt sql.NullString
 		invalidatedBy sql.NullInt64
 		createdAt     string
+		contentHash   sql.NullString
 	)
 	err := sc.Scan(
-		&m.ID, &m.ProjectID, &sessionID, &sprintID, &m.Type, &m.Scope, &m.Source, &m.Content,
+		&m.ID, &m.ProjectID, &sessionID, &sprintID, &episodeID, &m.Type, &m.Scope, &m.Source, &m.Content,
 		&tagsRaw, &snippet, &m.Confidence, &m.Hits, &lastHitAt, &m.Vitality,
-		&createdAt, &invalidatedAt, &invalidatedBy,
+		&createdAt, &invalidatedAt, &invalidatedBy, &contentHash,
 	)
 	if err != nil {
 		return err
@@ -215,6 +235,9 @@ func scanMemory(sc rowScanner, m *Memory) error {
 	}
 	if sprintID.Valid {
 		m.SprintID = &sprintID.Int64
+	}
+	if episodeID.Valid {
+		m.EpisodeID = &episodeID.Int64
 	}
 	if tagsRaw.Valid && tagsRaw.String != "" {
 		if err := json.Unmarshal([]byte(tagsRaw.String), &m.Tags); err != nil {
@@ -235,6 +258,9 @@ func scanMemory(sc rowScanner, m *Memory) error {
 	}
 	if m.CreatedAt, err = decodeTime(createdAt); err != nil {
 		return err
+	}
+	if contentHash.Valid {
+		m.ContentHash = contentHash.String
 	}
 	return nil
 }
@@ -363,10 +389,46 @@ func SanitizeFTSQuery(raw string) string {
 	return strings.Join(quoted, " ")
 }
 
+// SanitizeFTSQueryAny tokeniza una consulta libre uniendo tokens con OR
+// para recuperar candidatos similares ordenados por relevancia BM25.
+func SanitizeFTSQueryAny(raw string, minRuneLen, maxTerms int) string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(fields) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(fields))
+	var quoted []string
+	for _, f := range fields {
+		low := strings.ToLower(f)
+		if minRuneLen > 0 && len([]rune(low)) < minRuneLen {
+			continue
+		}
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		quoted = append(quoted, `"`+f+`"`)
+		if maxTerms > 0 && len(quoted) >= maxTerms {
+			break
+		}
+	}
+	if len(quoted) == 0 {
+		return SanitizeFTSQuery(raw)
+	}
+	return strings.Join(quoted, " OR ")
+}
+
 // SearchMemories ejecuta búsqueda FTS5 BM25 sobre memories(content, tags) con
 // query sanitizada (REQ-M3).
 func (r *MemoryRepo) SearchMemories(ctx context.Context, q MemorySearchQuery) ([]MemorySearchHit, error) {
-	matchExpr := SanitizeFTSQuery(q.Query)
+	var matchExpr string
+	if q.MatchAny {
+		matchExpr = SanitizeFTSQueryAny(q.Query, 3, 12)
+	} else {
+		matchExpr = SanitizeFTSQuery(q.Query)
+	}
 	if matchExpr == "" {
 		return []MemorySearchHit{}, nil
 	}
@@ -416,17 +478,19 @@ func scanMemoryWithScore(rows *sql.Rows, m *Memory, score *float64) error {
 	var (
 		sessionID     sql.NullInt64
 		sprintID      sql.NullInt64
+		episodeID     sql.NullInt64
 		tagsRaw       sql.NullString
 		snippet       sql.NullString
 		lastHitAt     sql.NullString
 		invalidatedAt sql.NullString
 		invalidatedBy sql.NullInt64
 		createdAt     string
+		contentHash   sql.NullString
 	)
 	err := rows.Scan(
-		&m.ID, &m.ProjectID, &sessionID, &sprintID, &m.Type, &m.Scope, &m.Source, &m.Content,
+		&m.ID, &m.ProjectID, &sessionID, &sprintID, &episodeID, &m.Type, &m.Scope, &m.Source, &m.Content,
 		&tagsRaw, &snippet, &m.Confidence, &m.Hits, &lastHitAt, &m.Vitality,
-		&createdAt, &invalidatedAt, &invalidatedBy, score,
+		&createdAt, &invalidatedAt, &invalidatedBy, &contentHash, score,
 	)
 	if err != nil {
 		return err
@@ -436,6 +500,9 @@ func scanMemoryWithScore(rows *sql.Rows, m *Memory, score *float64) error {
 	}
 	if sprintID.Valid {
 		m.SprintID = &sprintID.Int64
+	}
+	if episodeID.Valid {
+		m.EpisodeID = &episodeID.Int64
 	}
 	if tagsRaw.Valid && tagsRaw.String != "" {
 		if err := json.Unmarshal([]byte(tagsRaw.String), &m.Tags); err != nil {
@@ -457,5 +524,190 @@ func scanMemoryWithScore(rows *sql.Rows, m *Memory, score *float64) error {
 	if m.CreatedAt, err = decodeTime(createdAt); err != nil {
 		return err
 	}
+	if contentHash.Valid {
+		m.ContentHash = contentHash.String
+	}
 	return nil
+}
+
+// MemoryByID devuelve una memoria por su ID o ErrNotFound si no existe.
+func (r *MemoryRepo) MemoryByID(ctx context.Context, id int64) (Memory, error) {
+	if id <= 0 {
+		return Memory{}, fmt.Errorf("%w: memory id inválido %d", ErrInvalid, id)
+	}
+	var m Memory
+	err := scanMemory(r.db.QueryRowContext(ctx,
+		`SELECT `+memoryColumns+` FROM memories WHERE id = ?`, id), &m)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Memory{}, fmt.Errorf("%w: memoria %d", ErrNotFound, id)
+	}
+	if err != nil {
+		return Memory{}, fmt.Errorf("store: memory by id %d: %w", id, err)
+	}
+	return m, nil
+}
+
+// ProjectMemories devuelve las memorias de un proyecto en orden cronológico determinista.
+func (r *MemoryRepo) ProjectMemories(ctx context.Context, projectID int64, includeInvalidated bool) ([]Memory, error) {
+	if projectID <= 0 {
+		return nil, fmt.Errorf("%w: project_id requerido", ErrInvalid)
+	}
+	q := `SELECT ` + memoryColumns + ` FROM memories WHERE project_id = ?`
+	if !includeInvalidated {
+		q += ` AND invalidated_at IS NULL`
+	}
+	q += ` ORDER BY created_at ASC, id ASC`
+
+	rows, err := r.db.QueryContext(ctx, q, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("store: project memories %d: %w", projectID, err)
+	}
+	defer rows.Close()
+
+	var out []Memory
+	for rows.Next() {
+		var m Memory
+		if err := scanMemory(rows, &m); err != nil {
+			return nil, fmt.Errorf("store: scan project memory: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ExistsByHash indica si ya existe una memoria con el mismo content_hash en el proyecto.
+func (r *MemoryRepo) ExistsByHash(ctx context.Context, projectID int64, hash string) (bool, error) {
+	h := strings.TrimSpace(hash)
+	if projectID <= 0 || h == "" {
+		return false, nil
+	}
+	var exists int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM memories WHERE project_id = ? AND content_hash = ?)`,
+		projectID, h,
+	).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("store: exists by hash proyecto %d: %w", projectID, err)
+	}
+	return exists == 1, nil
+}
+
+// SupersedeMemory marca oldID como invalidada por newID dentro de una transacción
+// verificando existencia, mismo proyecto y ausencia de invalidación previa.
+func (r *MemoryRepo) SupersedeMemory(ctx context.Context, oldID, newID int64, at time.Time) error {
+	if oldID <= 0 || newID <= 0 || oldID == newID {
+		return fmt.Errorf("%w: ids inválidos para superseder (%d -> %d)", ErrInvalid, oldID, newID)
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin supersede: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		oldProj int64
+		oldInv  sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `SELECT project_id, invalidated_at FROM memories WHERE id = ?`, oldID).Scan(&oldProj, &oldInv)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: memoria %d", ErrNotFound, oldID)
+	}
+	if err != nil {
+		return fmt.Errorf("store: lookup old memoria %d: %w", oldID, err)
+	}
+	if oldInv.Valid {
+		return fmt.Errorf("%w: memoria %d ya fue invalidada", ErrInvalid, oldID)
+	}
+
+	var newProj int64
+	err = tx.QueryRowContext(ctx, `SELECT project_id FROM memories WHERE id = ?`, newID).Scan(&newProj)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: memoria nueva %d", ErrNotFound, newID)
+	}
+	if err != nil {
+		return fmt.Errorf("store: lookup new memoria %d: %w", newID, err)
+	}
+	if oldProj != newProj {
+		return fmt.Errorf("%w: no se puede invalidar entre proyectos distintos (%d vs %d)", ErrInvalid, oldProj, newProj)
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE memories SET invalidated_at = ?, invalidated_by = ? WHERE id = ? AND invalidated_at IS NULL`,
+		encodeTime(at), newID, oldID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: supersede %d -> %d: %w", oldID, newID, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("%w: memoria %d ya fue invalidada", ErrInvalid, oldID)
+	}
+	return tx.Commit()
+}
+
+const maxHistoryDepth = 50
+
+// MemoryHistory reconstruye la cadena de evolución (predecesoras y sucesoras) de
+// una memoria sin entrar en bucles ante ciclos y con tope de profundidad.
+func (r *MemoryRepo) MemoryHistory(ctx context.Context, id int64) ([]Memory, error) {
+	root, err := r.MemoryByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	visited := map[int64]bool{root.ID: true}
+	queue := []Memory{root}
+	var out []Memory
+
+	for len(queue) > 0 && len(out) < maxHistoryDepth {
+		cur := queue[0]
+		queue = queue[1:]
+		out = append(out, cur)
+
+		if cur.InvalidatedBy != nil && !visited[*cur.InvalidatedBy] && len(out)+len(queue) < maxHistoryDepth {
+			next, err := r.MemoryByID(ctx, *cur.InvalidatedBy)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return nil, err
+			}
+			if err == nil {
+				visited[next.ID] = true
+				queue = append(queue, next)
+			}
+		}
+
+		rows, err := r.db.QueryContext(ctx,
+			`SELECT `+memoryColumns+` FROM memories WHERE invalidated_by = ? ORDER BY created_at ASC, id ASC`,
+			cur.ID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("store: history predecessors %d: %w", cur.ID, err)
+		}
+		for rows.Next() {
+			var prev Memory
+			if scanErr := scanMemory(rows, &prev); scanErr != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("store: scan predecessor: %w", scanErr)
+			}
+			if !visited[prev.ID] && len(out)+len(queue) < maxHistoryDepth {
+				visited[prev.ID] = true
+				queue = append(queue, prev)
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return nil, rowsErr
+		}
+		_ = rows.Close()
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }

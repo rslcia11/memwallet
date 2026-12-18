@@ -45,6 +45,11 @@ type Repo interface {
 	RecordHits(ctx context.Context, updates map[int64]float64, hitAt time.Time) error
 	StableMemories(ctx context.Context, projectID int64, limit int) ([]store.Memory, error)
 	SearchMemories(ctx context.Context, q store.MemorySearchQuery) ([]store.MemorySearchHit, error)
+	MemoryByID(ctx context.Context, id int64) (store.Memory, error)
+	ProjectMemories(ctx context.Context, projectID int64, includeInvalidated bool) ([]store.Memory, error)
+	ExistsByHash(ctx context.Context, projectID int64, hash string) (bool, error)
+	SupersedeMemory(ctx context.Context, oldID, newID int64, at time.Time) error
+	MemoryHistory(ctx context.Context, id int64) ([]store.Memory, error)
 }
 
 // SessionRepo son las operaciones de sesiones que consume el Service. Las
@@ -75,6 +80,7 @@ type Service struct {
 	redactor Redactor
 	memory   Repo
 	sessions SessionRepo
+	judge    ContradictionJudge
 	now      func() time.Time
 	decay    DecayConfig
 }
@@ -89,6 +95,12 @@ func New(redactor Redactor, memory Repo, sessions SessionRepo) *Service {
 		now:      time.Now,
 		decay:    DefaultDecayConfig(),
 	}
+}
+
+// WithJudge configura un ContradictionJudge opcional para resolver contradicciones.
+func (s *Service) WithJudge(judge ContradictionJudge) *Service {
+	s.judge = judge
+	return s
 }
 
 // WithClock inyecta un reloj determinístico para tests de decay/vitality.
@@ -213,4 +225,79 @@ func (s *Service) LatestContext(ctx context.Context, projectID int64) (store.Mem
 // manual recuperable/listable, ES-5).
 func (s *Service) ListMemories(ctx context.Context, q store.MemoryQuery) (store.MemoryList, error) {
 	return s.memory.ListMemories(ctx, q)
+}
+
+// SaveMemoryAndResolve guarda una memoria nueva y evalúa contradicciones contra las
+// memorias activas más similares (top-K=5 FTS5) si hay un ContradictionJudge configurado.
+func (s *Service) SaveMemoryAndResolve(ctx context.Context, p store.SaveMemoryParams) (ResolutionResult, error) {
+	saved, err := s.SaveMemory(ctx, p)
+	if err != nil {
+		return ResolutionResult{}, err
+	}
+	return s.ResolveContradictions(ctx, saved)
+}
+
+// ResolveContradictions compara una memoria recién guardada contra candidatos
+// FTS5 del mismo proyecto e invalida las contradicciones/refinamientos de alta confianza.
+func (s *Service) ResolveContradictions(ctx context.Context, saved store.Memory) (ResolutionResult, error) {
+	res := ResolutionResult{Memory: saved}
+	if s.judge == nil {
+		return res, nil
+	}
+	candidates, err := s.memory.SearchMemories(ctx, store.MemorySearchQuery{
+		ProjectID: &saved.ProjectID,
+		Query:     saved.Content,
+		Limit:     contradictionCandidateLimit + 1,
+		MatchAny:  true,
+	})
+	if err != nil {
+		// Fail-soft: no bloquear el flujo si FTS5 falla con query especial.
+		return res, nil
+	}
+	res.UsedJudge = true
+	now := s.now().UTC()
+	for _, cand := range candidates {
+		if cand.Memory.ID == saved.ID || cand.Memory.InvalidatedAt != nil {
+			continue
+		}
+		if res.JudgedCount >= contradictionCandidateLimit {
+			break
+		}
+		res.JudgedCount++
+		j, jErr := s.judge.Judge(ctx, cand.Memory, saved)
+		if jErr != nil {
+			continue
+		}
+		if (j.Relation == RelationContradicts || j.Relation == RelationRefines) && j.Confidence >= contradictionConfidenceThreshold {
+			if err := s.memory.SupersedeMemory(ctx, cand.Memory.ID, saved.ID, now); err == nil {
+				res.SupersededIDs = append(res.SupersededIDs, cand.Memory.ID)
+			}
+		}
+	}
+	return res, nil
+}
+
+// Supersede marca manualmente una memoria previa como invalidada por otra nueva.
+func (s *Service) Supersede(ctx context.Context, oldID, newID int64) error {
+	return s.memory.SupersedeMemory(ctx, oldID, newID, s.now().UTC())
+}
+
+// History devuelve la línea evolutiva completa de una memoria (predecesoras y sucesoras).
+func (s *Service) History(ctx context.Context, id int64) ([]store.Memory, error) {
+	return s.memory.MemoryHistory(ctx, id)
+}
+
+// ProjectMemories lista todas las memorias del proyecto en orden determinista.
+func (s *Service) ProjectMemories(ctx context.Context, projectID int64, includeInvalidated bool) ([]store.Memory, error) {
+	return s.memory.ProjectMemories(ctx, projectID, includeInvalidated)
+}
+
+// ExistsByHash consulta si ya existe una memoria con ese content_hash en el proyecto.
+func (s *Service) ExistsByHash(ctx context.Context, projectID int64, hash string) (bool, error) {
+	return s.memory.ExistsByHash(ctx, projectID, hash)
+}
+
+// MemoryByID devuelve una memoria por su identificador.
+func (s *Service) MemoryByID(ctx context.Context, id int64) (store.Memory, error) {
+	return s.memory.MemoryByID(ctx, id)
 }

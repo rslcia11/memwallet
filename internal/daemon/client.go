@@ -323,3 +323,53 @@ func (c *Client) SearchMemories(ctx context.Context, query string, projectID *in
 	err := c.do(ctx, http.MethodGet, "/v1/memories/search?"+params.Encode(), nil, &out)
 	return out, err
 }
+
+// AnalyzeEpisodes implementa POST /v1/episodes/analyze (Fase 3B).
+func (c *Client) AnalyzeEpisodes(ctx context.Context, req AnalyzeEpisodesRequest) (AnalyzeEpisodesResponse, error) {
+	var out AnalyzeEpisodesResponse
+	err := c.do(ctx, http.MethodPost, "/v1/episodes/analyze", req, &out)
+	return out, err
+}
+
+// ListEpisodes implementa GET /v1/episodes (Fase 3B).
+func (c *Client) ListEpisodes(ctx context.Context, projectID int64, limit int) (ListEpisodesResponse, error) {
+	params := url.Values{}
+	params.Set("project_id", strconv.FormatInt(projectID, 10))
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	var out ListEpisodesResponse
+	err := c.do(ctx, http.MethodGet, "/v1/episodes?"+params.Encode(), nil, &out)
+	return out, err
+}
+
+// InvalidateMemory implementa POST /v1/memories/{id}/invalidate (Fase 3B).
+func (c *Client) InvalidateMemory(ctx context.Context, oldID, supersededByID int64, reason string) (InvalidateMemoryResponse, error) {
+	var out InvalidateMemoryResponse
+	err := c.do(ctx, http.MethodPost, fmt.Sprintf("/v1/memories/%d/invalidate", oldID), InvalidateMemoryRequest{
+		SupersededByID: supersededByID,
+		Reason:         reason,
+	}, &out)
+	return out, err
+}
+
+// MemoryHistory implementa GET /v1/memories/{id}/history (Fase 3B).
+func (c *Client) MemoryHistory(ctx context.Context, id int64) (MemoryHistoryResponse, error) {
+	var out MemoryHistoryResponse
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/v1/memories/%d/history", id), nil, &out)
+	return out, err
+}
+
+// ExportMemories implementa POST /v1/memories/export (Fase 3B).
+func (c *Client) ExportMemories(ctx context.Context, req TeamSyncRequest) (ExportMemoriesResponse, error) {
+	var out ExportMemoriesResponse
+	err := c.do(ctx, http.MethodPost, "/v1/memories/export", req, &out)
+	return out, err
+}
+
+// ImportMemories implementa POST /v1/memories/import (Fase 3B).
+func (c *Client) ImportMemories(ctx context.Context, req TeamSyncRequest) (ImportMemoriesResponse, error) {
+	var out ImportMemoriesResponse
+	err := c.do(ctx, http.MethodPost, "/v1/memories/import", req, &out)
+	return out, err
+}

@@ -213,3 +213,38 @@ func RenderSprintReport(rep SprintReportResponse) string {
 	}
 	return b.String()
 }
+
+// RenderAnalyzeEpisodes formatea el análisis de fricción y las lecciones extraídas.
+func RenderAnalyzeEpisodes(res AnalyzeEpisodesResponse) string {
+	if !res.Detected || res.Episode == nil {
+		return "sin fricción detectada\n"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "episodio #%d [%s/%s] (%d señales): %s\n",
+		res.Episode.ID, res.Episode.Kind, res.Episode.Severity, res.Episode.SignalCount, res.Episode.Summary)
+	for _, m := range res.Extracted {
+		fmt.Fprintf(&b, "  + memoria #%d (%s/%s): %s\n", m.ID, m.Type, m.Scope, m.Content)
+	}
+	if res.FallbackReason != "" {
+		fmt.Fprintf(&b, "modo extractor: fallback deterministic (%s)\n", res.FallbackReason)
+	}
+	return b.String()
+}
+
+// RenderMemoryHistory formatea la cadena evolutiva de una memoria.
+func RenderMemoryHistory(res MemoryHistoryResponse) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "historial memoria #%d (%d entradas)\n", res.MemoryID, res.Total)
+	for _, m := range res.History {
+		status := "activa"
+		if m.InvalidatedAt != nil {
+			if m.InvalidatedBy != nil {
+				status = fmt.Sprintf("invalidada_por=#%d", *m.InvalidatedBy)
+			} else {
+				status = "invalidada"
+			}
+		}
+		fmt.Fprintf(&b, "  #%d [%s] %s/%s: %s\n", m.ID, status, m.Type, m.Scope, m.Content)
+	}
+	return b.String()
+}

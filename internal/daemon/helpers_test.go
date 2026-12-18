@@ -15,6 +15,8 @@ import (
 
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
+	"memwallet/internal/extractor"
+	"memwallet/internal/llm"
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/redact"
@@ -67,6 +69,8 @@ func depsForStore(t *testing.T, st *store.Store) (daemon.Deps, wallet.Pricing) {
 		Memory:          memSvc,
 		OpencodeScanner: &stubOpencodeScanner{},
 		Sprints:         sprintSvc,
+		Episodes:        store.NewEpisodeRepo(st.DB()),
+		Extractor:       extractor.New(llm.NoopClient{}),
 	}, pricing
 }
 

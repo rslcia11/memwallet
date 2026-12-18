@@ -94,3 +94,9 @@ type SprintService interface {
 	Close(ctx context.Context, sprintID int64) (sprint.CloseResult, error)
 	Report(ctx context.Context, sprintID int64) (store.SprintReport, error)
 }
+
+// EpisodeRepo define el contrato de persistencia de episodios de fricción (Fase 3B, ADR-0020).
+type EpisodeRepo interface {
+	SaveEpisode(ctx context.Context, p store.SaveEpisodeParams) (store.Episode, error)
+	ListEpisodes(ctx context.Context, projectID int64, limit int) ([]store.Episode, error)
+}

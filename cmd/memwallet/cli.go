@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -29,7 +30,9 @@ import (
 
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
+	"memwallet/internal/extractor"
 	"memwallet/internal/hooks"
+	"memwallet/internal/llm"
 	"memwallet/internal/mcpserver"
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
@@ -84,6 +87,13 @@ Uso:
                                                lista memorias (RF-12)
   memwallet memory search <query> [--project <id>] [--limit <n>]
                                                búsqueda FTS5 BM25 × vitalidad (REQ-M3)
+  memwallet memory supersede <old_id> --by <new_id> [--reason <txt>]
+                                               invalida memoria previa indicando reemplazo (ADR-0020)
+  memwallet memory history <id>                muestra cadena evolutiva de una memoria (ADR-0020)
+  memwallet memory export [--file <path>]      exporta memorias estables a .memwallet/memory.jsonl
+  memwallet memory import [--file <path>]      importa e idempotenta memorias desde JSONL del equipo
+  memwallet friction analyze --transcript <path> [--auto-extract]
+                                               detecta episodios de fricción en trazas Claude Code
   memwallet sprint start <objetivo>            abre un sprint SCRUM para el proyecto actual (REQ-S1)
   memwallet sprint status                      estado + burndown del sprint activo (REQ-S3)
   memwallet sprint close [--id <id>]           cierra sprint con retrospectiva automática (REQ-M2)
@@ -102,6 +112,9 @@ Env:
   MEMWALLET_DISABLED=1     kill switch del shim de opencode
   MEMWALLET_HOOKS_CLAUDE=1 registra las rutas /v1/hooks/claude/* (hooks Claude Code, ADR-0010;
                            alternativo al flag --hooks-claude de 'memwallet daemon')
+  MEMWALLET_LLM_URL        URL base OpenAI-compatible opcional para extracción/contradicciones (OFF por defecto)
+  MEMWALLET_LLM_MODEL      modelo LLM opcional cuando MEMWALLET_LLM_URL está configurada
+  MEMWALLET_LLM_API_KEY    API key opcional (Bearer) para MEMWALLET_LLM_URL
 `
 
 // newClientDefault construye el client del contrato contra el daemon local
@@ -151,6 +164,8 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		err = cmdContext(ctx, args[1:], newClient(), stdout)
 	case "memory":
 		err = cmdMemory(ctx, args[1:], newClient(), stdout)
+	case "friction":
+		err = cmdFriction(ctx, args[1:], newClient(), stdout)
 	case "sprint":
 		err = cmdSprint(ctx, args[1:], newClient(), stdout)
 	case "connect":
@@ -230,8 +245,12 @@ func runDaemon(args []string, stderr io.Writer) int {
 		return exitError
 	}
 
+	llmClient := llm.FromEnv(os.Getenv)
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	if llmClient.Enabled() {
+		memSvc.WithJudge(memory.NewLLMContradictionJudge(llmClient, memory.RedactorFunc(redact.Redact)))
+	}
 	// Composición root única (D1): el MISMO syncer alimenta los hooks y el
 	// scanner de backfill (REQ-A); el scanner con ProjectsDir "" resuelve
 	// el dir real vía paths.ClaudeProjectsPath() (ADR-0012).
@@ -272,6 +291,8 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Scanner:         scanner,
 		OpencodeScanner: opencodeScanner,
 		Sprints:         sprintSvc,
+		Episodes:        store.NewEpisodeRepo(st.DB()),
+		Extractor:       extractor.New(llmClient),
 	})
 	registerClaudeHooks(srv, hooksClaudeEnabled(f.hooksClaude), logger, syncer)
 	if err := srv.Start(daemon.DefaultAddr); err != nil {
@@ -622,8 +643,16 @@ func cmdMemory(ctx context.Context, args []string, c *daemon.Client, stdout io.W
 		return cmdMemoryList(ctx, args[1:], c, stdout)
 	case "search":
 		return cmdMemorySearch(ctx, args[1:], c, stdout)
+	case "supersede":
+		return cmdMemorySupersede(ctx, args[1:], c, stdout)
+	case "history":
+		return cmdMemoryHistory(ctx, args[1:], c, stdout)
+	case "export":
+		return cmdMemoryExport(ctx, args[1:], c, stdout)
+	case "import":
+		return cmdMemoryImport(ctx, args[1:], c, stdout)
 	default:
-		return errors.New("memory: uso: memwallet memory list|search <args>")
+		return errors.New("memory: uso: memwallet memory list|search|supersede|history|export|import <args>")
 	}
 }
 
@@ -674,6 +703,125 @@ func cmdMemorySearch(ctx context.Context, args []string, c *daemon.Client, stdou
 		return fmt.Errorf("memory search: %w", err)
 	}
 	fmt.Fprint(stdout, daemon.RenderSearchResults(res, 120))
+	return nil
+}
+
+func cmdMemorySupersede(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("memory supersede: uso: memwallet memory supersede <old_id> --by <new_id> [--reason <txt>]")
+	}
+	oldID, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil || oldID <= 0 {
+		return fmt.Errorf("memory supersede: id inválido %q", args[0])
+	}
+	fs := flag.NewFlagSet("memory supersede", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	byID := fs.Int64("by", 0, "id de la memoria nueva que reemplaza")
+	reason := fs.String("reason", "", "motivo opcional")
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("memory supersede: %w", err)
+	}
+	if *byID <= 0 {
+		return errors.New("memory supersede: --by <new_id> requerido")
+	}
+	res, err := c.InvalidateMemory(ctx, oldID, *byID, *reason)
+	if err != nil {
+		return fmt.Errorf("memory supersede: %w", err)
+	}
+	fmt.Fprintf(stdout, "memoria #%d reemplazada por #%d (%s)\n", res.InvalidatedID, res.SupersededByID, res.Status)
+	return nil
+}
+
+func cmdMemoryHistory(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("memory history: falta el id (uso: memwallet memory history <id>)")
+	}
+	id, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("memory history: id inválido %q", args[0])
+	}
+	res, err := c.MemoryHistory(ctx, id)
+	if err != nil {
+		return fmt.Errorf("memory history: %w", err)
+	}
+	fmt.Fprint(stdout, daemon.RenderMemoryHistory(res))
+	return nil
+}
+
+func cmdMemoryExport(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	fs := flag.NewFlagSet("memory export", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	filePath := fs.String("file", "", "ruta destino JSONL (default .memwallet/memory.jsonl)")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("memory export: %w", err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("memory export: getwd: %w", err)
+	}
+	res, err := c.ExportMemories(ctx, daemon.TeamSyncRequest{
+		ProjectName: filepath.Base(cwd),
+		RootPath:    cwd,
+		FilePath:    *filePath,
+	})
+	if err != nil {
+		return fmt.Errorf("memory export: %w", err)
+	}
+	fmt.Fprintf(stdout, "exportadas %d memorias (%d omitidas) en %s\n", res.Exported, res.Skipped, res.Path)
+	return nil
+}
+
+func cmdMemoryImport(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	fs := flag.NewFlagSet("memory import", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	filePath := fs.String("file", "", "ruta origen JSONL (default .memwallet/memory.jsonl)")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("memory import: %w", err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("memory import: getwd: %w", err)
+	}
+	res, err := c.ImportMemories(ctx, daemon.TeamSyncRequest{
+		ProjectName: filepath.Base(cwd),
+		RootPath:    cwd,
+		FilePath:    *filePath,
+	})
+	if err != nil {
+		return fmt.Errorf("memory import: %w", err)
+	}
+	fmt.Fprintf(stdout, "importadas %d memorias (%d omitidas, %d inválidas) desde %s\n", res.Imported, res.Skipped, res.Invalid, res.Path)
+	return nil
+}
+
+func cmdFriction(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 || args[0] != "analyze" {
+		return errors.New("friction: uso: memwallet friction analyze --transcript <path> [--auto-extract]")
+	}
+	fs := flag.NewFlagSet("friction analyze", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	transcriptPath := fs.String("transcript", "", "ruta al transcript JSONL de Claude Code")
+	autoExtract := fs.Bool("auto-extract", false, "extraer y persistir lección del episodio")
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("friction analyze: %w", err)
+	}
+	if *transcriptPath == "" {
+		return errors.New("friction analyze: --transcript <path> es requerido")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("friction analyze: getwd: %w", err)
+	}
+	res, err := c.AnalyzeEpisodes(ctx, daemon.AnalyzeEpisodesRequest{
+		ProjectName:    filepath.Base(cwd),
+		RootPath:       cwd,
+		TranscriptPath: *transcriptPath,
+		AutoExtract:    *autoExtract,
+	})
+	if err != nil {
+		return fmt.Errorf("friction analyze: %w", err)
+	}
+	fmt.Fprint(stdout, daemon.RenderAnalyzeEpisodes(res))
 	return nil
 }
 

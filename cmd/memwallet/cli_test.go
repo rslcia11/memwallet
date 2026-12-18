@@ -18,6 +18,8 @@ import (
 
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
+	"memwallet/internal/extractor"
+	"memwallet/internal/llm"
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/redact"
@@ -66,14 +68,16 @@ func setupDaemonServerCLIWithDir(t *testing.T) (*daemon.Server, *daemon.Client, 
 	})
 	projectsDir := filepath.Join(t.TempDir(), "claude", "projects")
 	srv := daemon.New(daemon.Deps{
-		Store:    st,
-		Sessions: store.NewSessionRepo(st.DB()),
-		Requests: store.NewRequestRepo(st.DB()),
-		Projects: store.NewProjectRepo(st.DB()),
-		Stats:    store.NewStatsRepo(st.DB()),
-		Pricer:   wallet.NewPricer(pricing),
-		Memory:   memSvc,
-		Sprints:  sprintSvc,
+		Store:     st,
+		Sessions:  store.NewSessionRepo(st.DB()),
+		Requests:  store.NewRequestRepo(st.DB()),
+		Projects:  store.NewProjectRepo(st.DB()),
+		Stats:     store.NewStatsRepo(st.DB()),
+		Pricer:    wallet.NewPricer(pricing),
+		Memory:    memSvc,
+		Sprints:   sprintSvc,
+		Episodes:  store.NewEpisodeRepo(st.DB()),
+		Extractor: extractor.New(llm.NoopClient{}),
 		Scanner: claude.NewScanner(claude.ScannerDeps{
 			Syncer: claude.NewSyncer(claude.SyncDeps{
 				Sessions: store.NewSessionRepo(st.DB()),
@@ -976,5 +980,68 @@ func TestCmdSprintLifecycleAndMemorySearch(t *testing.T) {
 	code, stdout, stderr = runCLI(t, c, "sprint", "close")
 	if code != exitOK || !strings.Contains(stdout, "sprint #1 cerrado") {
 		t.Fatalf("sprint close: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestCmdFase3BFrictionSupersedeHistoryAndTeamSync(t *testing.T) {
+	c := setupDaemonCLI(t)
+	repoA := t.TempDir()
+	t.Chdir(repoA)
+
+	tracePath := filepath.Join(repoA, "trace.jsonl")
+	jsonl := strings.Join([]string{
+		`{"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"undefined: X"}]}}`,
+		`{"message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"undefined: X"}]}}`,
+		`{"message":{"content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"t3","is_error":true,"content":"undefined: X"}]}}`,
+	}, "\n")
+	if err := os.WriteFile(tracePath, []byte(jsonl), 0o644); err != nil {
+		t.Fatalf("WriteFile trace: %v", err)
+	}
+
+	code, stdout, stderr := runCLI(t, c, "friction", "analyze", "--transcript", tracePath, "--auto-extract")
+	if code != exitOK || !strings.Contains(stdout, "episodio #1") || !strings.Contains(stdout, "memoria #1") {
+		t.Fatalf("friction analyze: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Segunda memoria estable para superseder la #1.
+	if _, err := c.SaveMemory(context.Background(), daemon.SaveMemoryRequest{
+		ProjectName: filepath.Base(repoA),
+		RootPath:    repoA,
+		Type:        "lesson",
+		Scope:       "project",
+		Content:     "verificar imports antes de testear",
+	}); err != nil {
+		t.Fatalf("SaveMemory: %v", err)
+	}
+
+	code, stdout, stderr = runCLI(t, c, "memory", "supersede", "1", "--by", "2", "--reason", "lección mejorada")
+	if code != exitOK || !strings.Contains(stdout, "memoria #1 reemplazada por #2") {
+		t.Fatalf("memory supersede: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLI(t, c, "memory", "history", "1")
+	if code != exitOK || !strings.Contains(stdout, "invalidada_por=#2") {
+		t.Fatalf("memory history: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	syncFile := filepath.Join(repoA, ".memwallet", "memory.jsonl")
+	code, stdout, stderr = runCLI(t, c, "memory", "export")
+	if code != exitOK || !strings.Contains(stdout, "exportadas 1 memorias") {
+		t.Fatalf("memory export: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Import en un segundo directorio/proyecto + idempotencia.
+	repoB := t.TempDir()
+	t.Chdir(repoB)
+	code, stdout, stderr = runCLI(t, c, "memory", "import", "--file", syncFile)
+	if code != exitOK || !strings.Contains(stdout, "importadas 1 memorias") {
+		t.Fatalf("memory import 1: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runCLI(t, c, "memory", "import", "--file", syncFile)
+	if code != exitOK || !strings.Contains(stdout, "importadas 0 memorias (1 omitidas") {
+		t.Fatalf("memory import 2 (idempotente): code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

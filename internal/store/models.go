@@ -51,6 +51,7 @@ type Memory struct {
 	ProjectID     int64
 	SessionID     *int64
 	SprintID      *int64
+	EpisodeID     *int64
 	Type          string // fact|pattern|lesson|decision
 	Scope         string // project|sprint|session
 	Source        string // shim|manual
@@ -64,6 +65,35 @@ type Memory struct {
 	CreatedAt     time.Time
 	InvalidatedAt *time.Time // Fase 2: contradicciones, nunca borrar
 	InvalidatedBy *int64
+	ContentHash   string
+}
+
+// Episode representa un episodio detectado (fricción, hallazgo o decisión) en un proyecto.
+type Episode struct {
+	ID          int64
+	ProjectID   int64
+	SessionID   *int64
+	SprintID    *int64
+	Kind        string // friction|breakthrough|decision
+	Severity    string // low|medium|high
+	Summary     string
+	SignalCount int
+	SignalsJSON string
+	Resolved    bool
+	CreatedAt   time.Time
+}
+
+// SaveEpisodeParams define los parámetros para persistir un episodio detectado.
+type SaveEpisodeParams struct {
+	ProjectID   int64
+	SessionID   *int64
+	SprintID    *int64
+	Kind        string
+	Severity    string
+	Summary     string
+	SignalCount int
+	SignalsJSON string
+	Resolved    bool
 }
 
 // Sprint representa un sprint SCRUM por proyecto (Fase 3A).
@@ -125,6 +155,7 @@ type MemorySearchQuery struct {
 	ProjectID          *int64
 	Limit              int
 	IncludeInvalidated bool
+	MatchAny           bool
 }
 
 // ContextNote es la nota de contexto creada al cerrar sesión (RF-5).
@@ -211,16 +242,18 @@ type AddRequestParams struct {
 // SaveMemoryParams es la entrada de MemoryRepo.SaveMemory. El content ya
 // debe venir redactado (RF-13 — el redactor vive en el dominio, T-13).
 type SaveMemoryParams struct {
-	ProjectID  int64
-	SessionID  *int64
-	SprintID   *int64
-	Type       string
-	Scope      string
-	Source     string
-	Content    string
-	Tags       []string
-	Snippet    *string
-	Confidence float64 // 0 → se usa el default 1.0 de la DB
+	ProjectID   int64
+	SessionID   *int64
+	SprintID    *int64
+	EpisodeID   *int64
+	Type        string
+	Scope       string
+	Source      string
+	Content     string
+	Tags        []string
+	Snippet     *string
+	Confidence  float64 // 0 → se usa el default 1.0 de la DB
+	ContentHash string  // vacío → se computa automáticamente con ComputeContentHash
 }
 
 // MemoryQuery son los filtros de MemoryRepo.ListMemories. Limit/Offset

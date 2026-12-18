@@ -33,5 +33,6 @@ Nunca ejecutar `go build` tras cambios sin pedido explícito del usuario (regla 
 
 - Fase 0 (fundación) y Fase 1 (`sprint-1-wallet`, v0.1) completas y archivadas
 - Fase 2 (dogfooding + MCP server ADR-0017 + hardening SOTA ADR-0018) cerrada
-- Fase 3A (`fase3-sprints-cerebro`, ADR-0019): sprints SCRUM + burndown, decay Ebbinghaus/ACT-R, FTS5 (`memory_search`) y framing XML anti-poisoning implementados; siguiente: Fase 3B (detector de fricción, extractor LLM, contradicciones)
+- Fase 3A (`fase3-sprints-cerebro`, ADR-0019): sprints SCRUM + burndown, decay Ebbinghaus/ACT-R, FTS5 (`memory_search`) y framing XML anti-poisoning implementados
+- Fase 3B (`fase3b-friccion-contradicciones`, ADR-0020): detector de fricción (`episodes`), extractor redact-first con `NoopClient`/LLM opt-in, resolución de contradicciones (`supersede`/`history`) y sync Git `.memwallet/memory.jsonl` implementados; siguiente: Fase 4 (lanzamiento)
 - Snapshot más reciente: `docs/estado-2026-12-18.md` (ver sección 12 del `DOCUMENTO_MAESTRO.md` para el protocolo de auditoría)
