@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"memwallet/internal/buildinfo"
 	"memwallet/internal/claude"
 	"memwallet/internal/extractor"
 	"memwallet/internal/friction"
@@ -450,7 +451,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeErrorf(w, http.StatusInternalServerError, "internal", "db caída: %v", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, HealthResponse{Status: "ok", Version: version, DB: "ok"})
+	writeJSON(w, http.StatusOK, HealthResponse{Status: "ok", Version: buildinfo.Version, DB: "ok"})
 }
 
 // handleCreateSession responde POST /v1/sessions (endpoint 2, RF-4): upsert

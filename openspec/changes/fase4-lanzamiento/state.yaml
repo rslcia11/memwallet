@@ -1,0 +1,12 @@
+id: fase4-lanzamiento
+status: applied
+
+phases:
+  exploration: done
+  proposal:    done
+  spec:        done
+  design:      done
+  tasks:       done
+  apply:       done
+  verify:      pending
+  archive:     pending

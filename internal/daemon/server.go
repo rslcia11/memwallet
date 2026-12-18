@@ -15,10 +15,6 @@ import (
 	"memwallet/internal/wallet"
 )
 
-// version es la versión del daemon que expone GET /v1/health (design §3,
-// endpoint 1: {"status":"ok","version":"0.1.0","db":"ok"}).
-const version = "0.1.0"
-
 // DefaultAddr es el bind por defecto del daemon (ADR-0001, RNF-7): SOLO
 // loopback, sin auth (monousuario local). El daemon nunca se bindea a una
 // interfaz externa; si algún día se requiere bind externo, el ADR exige

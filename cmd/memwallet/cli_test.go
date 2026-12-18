@@ -1045,3 +1045,56 @@ func TestCmdFase3BFrictionSupersedeHistoryAndTeamSync(t *testing.T) {
 		t.Fatalf("memory import 2 (idempotente): code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
+
+func TestCmdVersionDoctorAndBench(t *testing.T) {
+	c := setupDaemonCLI(t)
+	const fakeKey = "sk-doctor-must-never-leak-999"
+	t.Setenv("MEMWALLET_LLM_API_KEY", fakeKey)
+
+	// version
+	code, stdout, stderr := runCLI(t, c, "version")
+	if code != exitOK || !strings.Contains(stdout, "memwallet ") {
+		t.Fatalf("version: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// doctor (plain + json) sin filtrar API key
+	code, stdout, stderr = runCLI(t, c, "doctor")
+	if code != exitOK || strings.Contains(stdout, fakeKey) || !strings.Contains(stdout, "api_key_set=true") {
+		t.Fatalf("doctor: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runCLI(t, c, "doctor", "--json")
+	if code != exitOK || strings.Contains(stdout, fakeKey) {
+		t.Fatalf("doctor --json: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var docMap map[string]any
+	if err := json.Unmarshal([]byte(stdout), &docMap); err != nil {
+		t.Fatalf("doctor --json inválido: %v (%s)", err, stdout)
+	}
+
+	// bench sintético (plain + json)
+	code, stdout, stderr = runCLI(t, c, "bench")
+	if code != exitOK || !strings.Contains(stdout, "PASS") {
+		t.Fatalf("bench: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runCLI(t, c, "bench", "--json")
+	if code != exitOK {
+		t.Fatalf("bench --json: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var benchMap map[string]any
+	if err := json.Unmarshal([]byte(stdout), &benchMap); err != nil {
+		t.Fatalf("bench --json inválido: %v (%s)", err, stdout)
+	}
+
+	// bench --from-db --json contra daemon vivo
+	code, stdout, stderr = runCLI(t, c, "bench", "--from-db", "--json")
+	if code != exitOK || !strings.Contains(stdout, `"mode": "live"`) {
+		t.Fatalf("bench --from-db --json: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// bench --from-db contra puerto cerrado -> exitError
+	deadClient := daemon.NewClientWithTimeout("http://127.0.0.1:1", 200*time.Millisecond)
+	code, _, stderr = runCLI(t, deadClient, "bench", "--from-db")
+	if code != exitError || stderr == "" {
+		t.Fatalf("bench --from-db caído: code=%d stderr=%q", code, stderr)
+	}
+}

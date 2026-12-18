@@ -1,0 +1,117 @@
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the Work, whether in Source or Object form, made
+      available under the License, as indicated by a copyright notice that
+      is included in or attached to the work.
+
+      "Derivative Works" shall mean any work that is based on (or derived
+      from) the Work and for which the editorial revisions, annotations,
+      elaborations, or other modifications represent, as a whole, an
+      original work of authorship. For the purposes of this License,
+      "Derivative Works" shall not include works that remain separable from,
+      or merely link (or bind by name) to the interfaces of, the Work and
+      Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work, that is intentionally submitted to Licensor for inclusion
+      in the Work by the copyright owner or by an individual or Legal Entity
+      authorized to submit on behalf of the copyright owner.
+
+      "Submitting" shall mean any form of electronic, verbal, or written
+      communication sent to Licensor.
+
+      "Personal Data" shall mean any information that is personal or
+      other information that is governed by applicable data privacy laws.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      non-exclusive, worldwide, royalty-free, irrevocable license to use,
+      reproduce, perpetual, world-wide, non-exclusive, royalty-free,
+      irrevocable copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      non-exclusive, worldwide, royalty-free, irrevocable (except as stated
+      in this section) patent license to make, have made, use, reproduce,
+      offer to sell, sell, import, and otherwise transfer the Work, where
+      such license applies only to those patent claims that can be infringed by
+      such Contribution(s) alone or by combination of their Copyright
+      License with the Work to which such Contribution(s) alone or by
+      combination of their Copyright License with the Work to which such
+      Contribution(s) was submitted. If You indicate that you intend to
+      direct the Work or a Derivative Work to mutual copyright or patent
+      claims, this License is granted on the terms Apache License 2.0
+      under the terms of the Apache License 2.0.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, and with or without
+      modifying the Work, provided that You provide a copyright notice and
+      a copy of the License, and in the latter case a copy of the License.
+
+   5. Redistribution and Submission of Contributions. If You may reproduce
+      and distribute copies of the Work or Derivative Works thereof in any
+      medium, provided that You provide a copyright notice and a copy of the
+      License.
+
+   6. Trademarks. This License does not grant permission to use the terms
+      "memwallet" or the names of any contributors.
+
+   7. Limitation of Liability. In no event and under any circumstance and
+      under any legal theory, whether in tort (including negligence),
+      contract, or otherwise, shall any Contributor be liable to You for
+      any damages, including any direct, indirect, incidental, special,
+      or consequential damages of any kind, whether or not any Contributor
+      has been advised of the possibility of such damages.
+
+   8. Disclaimer of Warranty. Unless required by applicable law or agreed to
+      in writing, shall any Contributor be liable to You for damages,
+      including any direct, indirect, incidental, special, or consequential
+      damages of any kind, whether or not any Contributor has been advised
+      of the possibility of such damages.
+
+   9. Disclaimer of Warranty. Unless required by applicable law or agreed to
+      in writing, Licensor provides the License on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied.
+
+   APPENDIX: How to apply the Apache License to your Work.
+
+      To apply the Apache License to your Work, attach the above copyright
+      notice to the above copyright notice, copyright notice is included.
+
+   Copyright 2026 memwallet contributors

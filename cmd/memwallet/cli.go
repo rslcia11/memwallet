@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,8 +29,11 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"memwallet/internal/bench"
+	"memwallet/internal/buildinfo"
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
+	"memwallet/internal/doctor"
 	"memwallet/internal/extractor"
 	"memwallet/internal/hooks"
 	"memwallet/internal/llm"
@@ -104,6 +108,9 @@ Uso:
                                                escanea ~/.claude/projects/*/ y sincroniza transcripts (REQ-A)
   memwallet sync opencode [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
                                                escanea opencode.db y sincroniza sesiones (ADR-0016)
+  memwallet version                            muestra versión, commit, fecha y plataforma
+  memwallet doctor [--json]                    diagnostica DB, daemon, shim, hooks y env LLM (sin secretos)
+  memwallet bench [--from-db] [--json]         harness reproducible de KPIs (sintético o vía daemon vivo)
   memwallet help                               esta ayuda
 
 Env:
@@ -187,6 +194,13 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		} else {
 			err = cmdSyncClaude(ctx, args[1:], factory, stdout)
 		}
+	case "version":
+		fmt.Fprintln(stdout, buildinfo.Get().String())
+		return exitOK
+	case "doctor":
+		err = cmdDoctor(ctx, args[1:], newClient(), stdout)
+	case "bench":
+		err = cmdBench(ctx, args[1:], newClient(), stdout)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -1079,6 +1093,87 @@ func cmdSyncOpencode(ctx context.Context, args []string, newClient func() *daemo
 		resp.Scanned, resp.Synced, resp.Skipped, resp.Errors)
 	for _, s := range resp.Sessions {
 		fmt.Fprintf(stdout, "  %s\n", s)
+	}
+	return nil
+}
+
+// --- doctor / bench (Fase 4, ADR-0021) -------------------------------------
+
+func cmdDoctor(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", false, "imprimir salida en JSON")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("doctor: %w", err)
+	}
+	rep := doctor.Run(ctx, doctor.Deps{
+		HealthCheck: func(hctx context.Context) (string, error) {
+			h, err := c.Health(hctx)
+			if err != nil {
+				return "", err
+			}
+			return h.Version, nil
+		},
+		Getenv:      os.Getenv,
+		DataDir:     paths.DataDir,
+		DBPath:      paths.DBPath,
+		OpenCodeDir: opencode.PluginsDir,
+		ClaudePath:  paths.ClaudeSettingsPath,
+		Stat:        os.Stat,
+		ReadFile:    os.ReadFile,
+	})
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return fmt.Errorf("doctor: encode json: %w", err)
+		}
+	} else {
+		fmt.Fprint(stdout, doctor.Render(rep))
+	}
+	if rep.Fail > 0 {
+		return fmt.Errorf("doctor: %d check(s) fallaron", rep.Fail)
+	}
+	return nil
+}
+
+func cmdBench(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fromDB := fs.Bool("from-db", false, "auditar métricas reales vía daemon local")
+	asJSON := fs.Bool("json", false, "imprimir salida en JSON")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("bench: %w", err)
+	}
+	if *fromDB {
+		rep, err := bench.RunLive(ctx, c)
+		if err != nil {
+			return fmt.Errorf("bench: %w", err)
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(rep)
+		}
+		fmt.Fprint(stdout, bench.RenderLive(rep))
+		return nil
+	}
+
+	rep, err := bench.RunSynthetic(ctx)
+	if err != nil {
+		return fmt.Errorf("bench: %w", err)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return fmt.Errorf("bench: encode json: %w", err)
+		}
+	} else {
+		fmt.Fprint(stdout, bench.RenderSynthetic(rep))
+	}
+	if !rep.Passed {
+		return errors.New("bench: algún gate KPI no pasó")
 	}
 	return nil
 }
