@@ -41,6 +41,11 @@ func Build(client *daemon.Client, supervisor *DaemonSupervisor) *mcp.Server {
 	}, tools.MemoryList)
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "memory_search",
+		Description: "Busca memorias relevantes por texto completo (FTS5 BM25 × vitalidad, REQ-M3).",
+	}, tools.MemorySearch)
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "stats",
 		Description: "Costo y tokens por sesión/proyecto, con % de cache hit (RF-11) — el diferenciador de memwallet frente a memoria sin contabilidad.",
 	}, tools.Stats)

@@ -5,6 +5,7 @@ import (
 
 	"memwallet/internal/claude"
 	"memwallet/internal/opencode"
+	"memwallet/internal/sprint"
 	"memwallet/internal/store"
 )
 
@@ -83,4 +84,13 @@ type ClaudeScanner interface {
 // toca opencode.db directamente (mismo patrón que ClaudeScanner).
 type OpencodeScanner interface {
 	Run(ctx context.Context, opts opencode.ScanOptions) (opencode.ScanResult, error)
+}
+
+// SprintService define el contrato del servicio SCRUM consumido por los
+// endpoints /v1/sprints/* (Fase 3A, ADR-0019).
+type SprintService interface {
+	Start(ctx context.Context, projectName, rootPath, goal string) (store.Sprint, error)
+	Active(ctx context.Context, rootPath string) (store.Sprint, error)
+	Close(ctx context.Context, sprintID int64) (sprint.CloseResult, error)
+	Report(ctx context.Context, sprintID int64) (store.SprintReport, error)
 }

@@ -40,6 +40,9 @@ func TestShimContratoSinDeriva(t *testing.T) {
 		"hook compacting":      "experimental.session.compacting",
 		"log estructurado":     "client.app.log",
 		"nunca throw (R4)":     "catch (err)",
+		"XML anti-poisoning":   `<memwallet_context data_only="true"`,
+		"sección stable XML":   "stable_context",
+		"sección dynamic XML":  "dynamic_context",
 	}
 	for name, want := range cases {
 		if !strings.Contains(src, want) {

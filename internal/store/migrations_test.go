@@ -53,7 +53,7 @@ func TestMigrateFromScratch(t *testing.T) {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	// Las versiones 0001-0004 quedaron registradas una sola vez.
+	// Las versiones 0001-0005 quedaron registradas una sola vez.
 	rows, err := s.db.Query(`SELECT version, name FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
@@ -67,6 +67,7 @@ func TestMigrateFromScratch(t *testing.T) {
 		{2, "0002_memories_source_claude"},
 		{3, "0003_sessions_external_id"},
 		{4, "0004_requests_cache_write_tokens"},
+		{5, "0005_fase3_sprints_fts5"},
 	}
 	var got int
 	for rows.Next() {
@@ -92,10 +93,10 @@ func TestMigrateFromScratch(t *testing.T) {
 		t.Errorf("schema_migrations registradas = %d, want %d", got, len(wantMigrations))
 	}
 
-	// Todas las tablas del design §2 (más schema_migrations del runner).
+	// Todas las tablas del design §2 (más schema_migrations y memories_fts).
 	wantTables := []string{
 		"schema_migrations", "projects", "sprints", "sessions",
-		"requests", "memories",
+		"requests", "memories", "memories_fts",
 	}
 	for _, tbl := range wantTables {
 		var cnt int
@@ -110,11 +111,11 @@ func TestMigrateFromScratch(t *testing.T) {
 		}
 	}
 
-	// Los 7 índices explícitos del design §2 + idx_sessions_external_id (D1).
+	// Los índices explícitos del design §2 + 0003 + 0005.
 	wantIndexes := []string{
 		"idx_sessions_project", "idx_requests_session", "idx_requests_ts",
 		"idx_memories_project", "idx_memories_session", "idx_memories_invalid",
-		"idx_sessions_external_id",
+		"idx_sessions_external_id", "idx_memories_sprint", "idx_sprints_active_project",
 	}
 	for _, idx := range wantIndexes {
 		var cnt int
@@ -197,8 +198,8 @@ func TestMigrateIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations error = %v", err)
 	}
-	if n != 4 {
-		t.Errorf("schema_migrations tiene %d filas, want 4", n)
+	if n != 5 {
+		t.Errorf("schema_migrations tiene %d filas, want 5", n)
 	}
 }
 
@@ -366,6 +367,16 @@ func TestMigrateUpgradeKeepsData(t *testing.T) {
 		encodeTime(time.Now()),
 	); err == nil {
 		t.Error("INSERT cache_write_tokens=-1 = nil error, want CHECK constraint failure")
+	}
+
+	// Migración 0005: la memoria preexistente de la era 0001 quedó indexada en memories_fts (rebuild).
+	memRepo := NewMemoryRepo(s.db)
+	hits, err := memRepo.SearchMemories(t.Context(), MemorySearchQuery{Query: "era"})
+	if err != nil {
+		t.Fatalf("SearchMemories() error = %v", err)
+	}
+	if len(hits) != 1 || hits[0].Memory.ID != 1 {
+		t.Errorf("SearchMemories('era') = %+v, want memoria #1 de la era 0001", hits)
 	}
 }
 

@@ -50,6 +50,7 @@ type Memory struct {
 	ID            int64
 	ProjectID     int64
 	SessionID     *int64
+	SprintID      *int64
 	Type          string // fact|pattern|lesson|decision
 	Scope         string // project|sprint|session
 	Source        string // shim|manual
@@ -63,6 +64,67 @@ type Memory struct {
 	CreatedAt     time.Time
 	InvalidatedAt *time.Time // Fase 2: contradicciones, nunca borrar
 	InvalidatedBy *int64
+}
+
+// Sprint representa un sprint SCRUM por proyecto (Fase 3A).
+type Sprint struct {
+	ID        int64
+	ProjectID int64
+	Goal      string
+	Status    string // planned|active|closed
+	StartedAt *time.Time
+	ClosedAt  *time.Time
+}
+
+// SprintSessionStat es el desglose por sesión dentro de un SprintReport.
+type SprintSessionStat struct {
+	SessionID int64
+	Model     string
+	CostUSD   float64
+	Requests  int64
+}
+
+// ModelCachedTokens acumula los tokens leídos de caché por modelo en un sprint
+// para calcular el ahorro estimado con tarifas del wallet.
+type ModelCachedTokens struct {
+	Model        string
+	CachedTokens int64
+}
+
+// SprintReport consolida la economía de tokens y el ciclo de vida de memorias
+// de un sprint (REQ-S3).
+type SprintReport struct {
+	Sprint                   Sprint
+	ProjectName              string
+	Requests                 int64
+	InputTokens              int64
+	OutputTokens             int64
+	CachedTokens             int64
+	CacheWriteTokens         int64
+	CostUSD                  float64
+	CacheHitRate             float64
+	InputOutputRatio         float64
+	EstimatedCacheSavingsUSD float64
+	CachedByModel            []ModelCachedTokens
+	BySession                []SprintSessionStat
+	PromotedCount            int
+	ArchivedCount            int
+	ActiveMemoriesCount      int
+}
+
+// MemorySearchHit representa un resultado de búsqueda FTS5 con score BM25
+// positivo (-bm25 de SQLite).
+type MemorySearchHit struct {
+	Memory Memory
+	BM25   float64
+}
+
+// MemorySearchQuery parametriza SearchMemories sobre FTS5 (REQ-M3).
+type MemorySearchQuery struct {
+	Query              string
+	ProjectID          *int64
+	Limit              int
+	IncludeInvalidated bool
 }
 
 // ContextNote es la nota de contexto creada al cerrar sesión (RF-5).
@@ -129,6 +191,7 @@ type CreateSessionParams struct {
 	Agent       string
 	Model       string
 	ExternalID  *string
+	SprintID    *int64
 	StartedAt   time.Time
 }
 
@@ -150,6 +213,7 @@ type AddRequestParams struct {
 type SaveMemoryParams struct {
 	ProjectID  int64
 	SessionID  *int64
+	SprintID   *int64
 	Type       string
 	Scope      string
 	Source     string

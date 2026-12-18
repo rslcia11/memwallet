@@ -49,6 +49,7 @@ type Deps struct {
 	Memory          *memory.Service // RF-5/RF-6/RF-12: notas redactadas, reinyección
 	Scanner         ClaudeScanner   // REQ-C (T-9): backfill manual de transcripts de CC
 	OpencodeScanner OpencodeScanner // ADR-0016: backfill manual/periódico de opencode.db
+	Sprints         SprintService   // Fase 3A (ADR-0019): opcional, sprints SCRUM
 }
 
 // Server es el daemon HTTP loopback /v1 (RF-7). El router es un
@@ -150,6 +151,8 @@ func httpStatus(err error) (int, string) {
 	case errors.Is(err, store.ErrNotFound):
 		return http.StatusNotFound, "not_found"
 	case errors.Is(err, store.ErrAlreadyClosed):
+		return http.StatusConflict, "conflict"
+	case errors.Is(err, store.ErrActiveSprintExists):
 		return http.StatusConflict, "conflict"
 	case errors.Is(err, store.ErrNoContext):
 		return http.StatusNotFound, "no_context"

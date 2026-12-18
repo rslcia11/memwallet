@@ -11,7 +11,10 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
+	"time"
 
 	"memwallet/internal/redact"
 	"memwallet/internal/store"
@@ -39,6 +42,9 @@ type Repo interface {
 	SaveMemory(ctx context.Context, p store.SaveMemoryParams) (store.Memory, error)
 	LatestContext(ctx context.Context, projectID int64) (store.Memory, error)
 	ListMemories(ctx context.Context, q store.MemoryQuery) (store.MemoryList, error)
+	RecordHits(ctx context.Context, updates map[int64]float64, hitAt time.Time) error
+	StableMemories(ctx context.Context, projectID int64, limit int) ([]store.Memory, error)
+	SearchMemories(ctx context.Context, q store.MemorySearchQuery) ([]store.MemorySearchHit, error)
 }
 
 // SessionRepo son las operaciones de sesiones que consume el Service. Las
@@ -47,19 +53,50 @@ type SessionRepo interface {
 	CloseSession(ctx context.Context, id int64, note string) (store.ContextNote, error)
 }
 
-// Service implementa el ciclo mínimo de memoria: nota al cerrar (RF-5),
-// reinyección (RF-6) y remember manual (RF-12), con redacción obligatoria
-// antes de persistir (RF-13, RNF-10).
+// ContextBundle agrupa el contexto estable (scope='project', cache-friendly)
+// y el dinámico (última nota de sesión) recuperados para reinyección.
+type ContextBundle struct {
+	Stable  []store.Memory
+	Dynamic []store.Memory
+}
+
+// SearchResult combina el resultado FTS5 BM25 con su vitalidad viva.
+type SearchResult struct {
+	Memory   store.Memory
+	Score    float64
+	BM25     float64
+	Vitality float64
+}
+
+// Service implementa el ciclo de memoria: nota al cerrar (RF-5),
+// reinyección cache-aware con hits/vitality (RF-6/REQ-M1), remember manual
+// con redacción + guard anti-poisoning (RF-12/REQ-SEC1) y búsqueda FTS5.
 type Service struct {
 	redactor Redactor
 	memory   Repo
 	sessions SessionRepo
+	now      func() time.Time
+	decay    DecayConfig
 }
 
 // New construye el Service con DI explícita (RNF-2): redactor inyectable y
 // repos de store. Sin singletons ni estado global.
 func New(redactor Redactor, memory Repo, sessions SessionRepo) *Service {
-	return &Service{redactor: redactor, memory: memory, sessions: sessions}
+	return &Service{
+		redactor: redactor,
+		memory:   memory,
+		sessions: sessions,
+		now:      time.Now,
+		decay:    DefaultDecayConfig(),
+	}
+}
+
+// WithClock inyecta un reloj determinístico para tests de decay/vitality.
+func (s *Service) WithClock(now func() time.Time) *Service {
+	if now != nil {
+		s.now = now
+	}
+	return s
 }
 
 // CloseSession cierra la sesión y, si note != "", persiste la nota de
@@ -78,16 +115,89 @@ func (s *Service) CloseSession(ctx context.Context, sessionID int64, note string
 }
 
 // SaveMemory persiste una memoria (remember manual, RF-12) con el content
-// redactado en el punto ÚNICO (RF-13, ADR-0006). Tags y snippet no se
-// redactan en v0.1: ningún path de entrada los puebla (el content es el único
-// campo de texto libre; documentado por si entra un path futuro).
+// redactado en el punto ÚNICO (RF-13, ADR-0006) e inspeccionado por el guard
+// anti-poisoning (REQ-SEC1, modo flag+neutralización fail-soft R4).
 func (s *Service) SaveMemory(ctx context.Context, p store.SaveMemoryParams) (store.Memory, error) {
 	red, err := s.redactor.Redact(p.Content)
 	if err != nil {
 		return store.Memory{}, fmt.Errorf("memory: redactar content: %w", err)
 	}
 	p.Content = red.Text
+	if InspectContent(p.Content).Suspect {
+		p.Tags = AppendUniqueTag(p.Tags, TagInjectionSuspect)
+	}
 	return s.memory.SaveMemory(ctx, p)
+}
+
+// Context devuelve memorias estables (scope='project') y la última nota de
+// sesión del proyecto para reinyección cache-aware, incrementando hits y
+// refrescando la vitalidad de las memorias devueltas (REQ-M1, REQ-SEC1).
+func (s *Service) Context(ctx context.Context, projectID int64) (ContextBundle, error) {
+	stable, err := s.memory.StableMemories(ctx, projectID, 5)
+	if err != nil {
+		return ContextBundle{}, err
+	}
+	var dynamic []store.Memory
+	latest, err := s.memory.LatestContext(ctx, projectID)
+	switch {
+	case err == nil:
+		dynamic = []store.Memory{latest}
+	case errors.Is(err, store.ErrNoContext):
+		if len(stable) == 0 {
+			return ContextBundle{}, err
+		}
+	default:
+		return ContextBundle{}, err
+	}
+
+	now := s.now().UTC()
+	updates := make(map[int64]float64, len(stable)+len(dynamic))
+	for i := range stable {
+		stable[i].Hits++
+		stable[i].LastHitAt = &now
+		v := ComputeVitality(stable[i], now, s.decay)
+		stable[i].Vitality = v
+		updates[stable[i].ID] = v
+	}
+	for i := range dynamic {
+		dynamic[i].Hits++
+		dynamic[i].LastHitAt = &now
+		v := ComputeVitality(dynamic[i], now, s.decay)
+		dynamic[i].Vitality = v
+		updates[dynamic[i].ID] = v
+	}
+	// Best-effort: el tracking de hits nunca debe romper una lectura de contexto.
+	_ = s.memory.RecordHits(ctx, updates, now)
+	return ContextBundle{Stable: stable, Dynamic: dynamic}, nil
+}
+
+// Search ejecuta búsqueda FTS5 BM25 y re-rankea combinando relevancia textual
+// con vitalidad viva (REQ-M3).
+func (s *Service) Search(ctx context.Context, q store.MemorySearchQuery) ([]SearchResult, error) {
+	hits, err := s.memory.SearchMemories(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().UTC()
+	out := make([]SearchResult, 0, len(hits))
+	for _, h := range hits {
+		v := ComputeVitality(h.Memory, now, s.decay)
+		h.Memory.Vitality = v
+		score := h.BM25 * (0.2 + 0.8*v)
+		out = append(out, SearchResult{
+			Memory:   h.Memory,
+			Score:    score,
+			BM25:     h.BM25,
+			Vitality: v,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Memory.ID > out[j].Memory.ID
+	})
+	return out, nil
 }
 
 // LatestContext devuelve la última nota fact/session no invalidada del

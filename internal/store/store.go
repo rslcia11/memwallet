@@ -27,11 +27,12 @@ const driverName = "sqlite"
 // el syncer de CC para detectar un external_id duplicado insertado por un
 // proceso concurrente (T-2).
 var (
-	ErrNotFound      = errors.New("store: no encontrado")
-	ErrAlreadyClosed = errors.New("store: sesión ya cerrada")
-	ErrNoContext     = errors.New("store: sin nota de contexto previa")
-	ErrInvalid       = errors.New("store: dato inválido")
-	ErrAlreadySynced = errors.New("store: sesión ya sincronizada (external_id duplicado)")
+	ErrNotFound           = errors.New("store: no encontrado")
+	ErrAlreadyClosed      = errors.New("store: sesión ya cerrada")
+	ErrNoContext          = errors.New("store: sin nota de contexto previa")
+	ErrInvalid            = errors.New("store: dato inválido")
+	ErrAlreadySynced      = errors.New("store: sesión ya sincronizada (external_id duplicado)")
+	ErrActiveSprintExists = errors.New("store: el proyecto ya tiene un sprint activo")
 )
 
 // Store envuelve la conexión a la base SQLite global.

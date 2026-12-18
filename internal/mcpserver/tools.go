@@ -181,6 +181,34 @@ func (t *Tools) MemoryList(ctx context.Context, _ *mcp.CallToolRequest, args Mem
 	return textResult(daemon.RenderMemoryList(list, 200)), nil, nil
 }
 
+// --- memory_search ----------------------------------------------------------
+
+// MemorySearchArgs son los argumentos del tool "memory_search" (REQ-M3).
+type MemorySearchArgs struct {
+	Query     string `json:"query" jsonschema:"consulta de búsqueda FTS5 (tolera acentos)"`
+	ProjectID int64  `json:"project_id,omitempty" jsonschema:"id numérico del proyecto (opcional)"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"límite de resultados (default 20)"`
+}
+
+func (t *Tools) MemorySearch(ctx context.Context, _ *mcp.CallToolRequest, args MemorySearchArgs) (*mcp.CallToolResult, any, error) {
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		return errResult("memory_search: query es requerido"), nil, nil
+	}
+	if res := t.ensureDaemon(ctx); res != nil {
+		return res, nil, nil
+	}
+	var projectID *int64
+	if args.ProjectID > 0 {
+		projectID = &args.ProjectID
+	}
+	found, err := t.Client.SearchMemories(ctx, query, projectID, args.Limit)
+	if err != nil {
+		return errResult("memory_search: %v", err), nil, nil
+	}
+	return textResult(daemon.RenderSearchResults(found, 200)), nil, nil
+}
+
 // --- stats ----------------------------------------------------------------
 
 // StatsArgs son los argumentos del tool "stats" (equivalente MCP de

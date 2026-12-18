@@ -220,6 +220,35 @@ func TestMemoryListDespuesDeRemember(t *testing.T) {
 	}
 }
 
+// --- memory_search ----------------------------------------------------------
+
+func TestMemorySearchRequiereQuery(t *testing.T) {
+	tools := &mcpserver.Tools{Client: setupDaemon(t)}
+	res, _, err := tools.MemorySearch(context.Background(), nil, mcpserver.MemorySearchArgs{})
+	if err != nil {
+		t.Fatalf("MemorySearch() error = %v, want nil", err)
+	}
+	if !res.IsError {
+		t.Fatal("IsError = false, want true (query vacío)")
+	}
+}
+
+func TestMemorySearchEncuentraConDiacriticos(t *testing.T) {
+	tools := &mcpserver.Tools{Client: setupDaemon(t)}
+	if _, _, err := tools.Remember(context.Background(), nil, mcpserver.RememberArgs{
+		RootPath: `C:\proj\search`, Content: "sesión de arquitectura con SQLite FTS5",
+	}); err != nil {
+		t.Fatalf("Remember() setup error = %v", err)
+	}
+	res, _, err := tools.MemorySearch(context.Background(), nil, mcpserver.MemorySearchArgs{Query: "sesion SQLite"})
+	if err != nil || res.IsError {
+		t.Fatalf("MemorySearch() error = %v, IsError = %v (%s)", err, res.IsError, textOf(res))
+	}
+	if got := textOf(res); !strings.Contains(got, "1 resultado(s)") || !strings.Contains(got, "FTS5") {
+		t.Errorf("resultado = %q, want 1 resultado FTS5", got)
+	}
+}
+
 // --- stats ------------------------------------------------------------------
 
 func TestStatsVacioNoRompe(t *testing.T) {

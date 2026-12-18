@@ -21,6 +21,7 @@ import (
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/redact"
+	"memwallet/internal/sprint"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -57,6 +58,12 @@ func setupDaemonServerCLIWithDir(t *testing.T) (*daemon.Server, *daemon.Client, 
 	}
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	sprintSvc := sprint.New(sprint.Deps{
+		Sprints:  store.NewSprintRepo(st.DB()),
+		Memories: store.NewMemoryRepo(st.DB()),
+		Projects: store.NewProjectRepo(st.DB()),
+		Pricing:  pricing,
+	})
 	projectsDir := filepath.Join(t.TempDir(), "claude", "projects")
 	srv := daemon.New(daemon.Deps{
 		Store:    st,
@@ -66,6 +73,7 @@ func setupDaemonServerCLIWithDir(t *testing.T) (*daemon.Server, *daemon.Client, 
 		Stats:    store.NewStatsRepo(st.DB()),
 		Pricer:   wallet.NewPricer(pricing),
 		Memory:   memSvc,
+		Sprints:  sprintSvc,
 		Scanner: claude.NewScanner(claude.ScannerDeps{
 			Syncer: claude.NewSyncer(claude.SyncDeps{
 				Sessions: store.NewSessionRepo(st.DB()),
@@ -347,10 +355,11 @@ func TestCmdContextPreview(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("code = %d, want 0 (stderr: %s)", code, stderr)
 	}
-	// El preview es el MISMO texto que inyecta el shim (Q3): header del
-	// envelope + content redactado (nunca el secreto).
+	// El preview es el MISMO XML declarativo que inyecta el shim (Q3,
+	// ADR-0019): <memwallet_context> + <dynamic_context> + content redactado.
 	for _, want := range []string{
-		"## Memwallet — contexto de la sesión anterior (memoria #",
+		`<memwallet_context data_only="true"`,
+		"<dynamic_context>",
 		"{{ANTHROPIC_KEY}}",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -917,5 +926,55 @@ func TestMCPServeDaemonArgsExcluyeScanOpencode(t *testing.T) {
 	}
 	if has("--scan-opencode") {
 		t.Errorf("mcpServeDaemonArgs = %v incluye --scan-opencode (riesgo de doble conteo ADR-0016)", mcpServeDaemonArgs)
+	}
+}
+
+func TestCmdSprintLifecycleAndMemorySearch(t *testing.T) {
+	c := setupDaemonCLI(t)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd() error = %v", err)
+	}
+
+	// Sin sprint activo → status informa limpio.
+	code, stdout, stderr := runCLI(t, c, "sprint", "status")
+	if code != exitOK || !strings.Contains(stdout, "sin sprint activo") {
+		t.Fatalf("status sin sprint: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Start sprint para cwd.
+	code, stdout, stderr = runCLI(t, c, "sprint", "start", "Entrega Fase 3A")
+	if code != exitOK || !strings.Contains(stdout, "sprint #1 iniciado") {
+		t.Fatalf("sprint start: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Remember + memory search con diacríticos.
+	code, _, stderr = runCLI(t, c, "remember", "decisión arquitectónica de SQLite FTS5")
+	if code != exitOK {
+		t.Fatalf("remember: code=%d stderr=%q", code, stderr)
+	}
+	code, stdout, stderr = runCLI(t, c, "memory", "search", "decision FTS5")
+	if code != exitOK || !strings.Contains(stdout, "1 resultado(s)") {
+		t.Fatalf("memory search: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Sesión asociada + report + close.
+	sess := mustCreateSessionCLI(t, c, daemon.CreateSessionRequest{
+		ProjectName: filepath.Base(cwd), RootPath: cwd, Agent: "opencode", Model: "kimi-k3",
+	})
+	if _, err := c.AddRequest(context.Background(), sess.SessionID, daemon.AddRequestRequest{
+		InputTokens: 50_000, OutputTokens: 1_000, CachedTokens: 40_000,
+	}); err != nil {
+		t.Fatalf("AddRequest() error = %v", err)
+	}
+
+	code, stdout, stderr = runCLI(t, c, "sprint", "report")
+	if code != exitOK || !strings.Contains(stdout, "input_output_ratio:") || !strings.Contains(stdout, "cache_savings_usd:") {
+		t.Fatalf("sprint report: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLI(t, c, "sprint", "close")
+	if code != exitOK || !strings.Contains(stdout, "sprint #1 cerrado") {
+		t.Fatalf("sprint close: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

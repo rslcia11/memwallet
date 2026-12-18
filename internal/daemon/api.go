@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"memwallet/internal/claude"
+	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
@@ -37,6 +38,11 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /v1/projects/{id}", s.handleProjectByID)   // adición B5 (T-22)
 	m.HandleFunc("POST /v1/sync/claude", s.handleSyncClaude)     // REQ-C (T-10)
 	m.HandleFunc("POST /v1/sync/opencode", s.handleSyncOpencode) // ADR-0016
+	m.HandleFunc("POST /v1/sprints", s.handleStartSprint)
+	m.HandleFunc("GET /v1/sprints/active", s.handleActiveSprint)
+	m.HandleFunc("POST /v1/sprints/{id}/close", s.handleCloseSprint)
+	m.HandleFunc("GET /v1/sprints/{id}/report", s.handleSprintReport)
+	m.HandleFunc("GET /v1/memories/search", s.handleSearchMemories)
 }
 
 // --- DTOs del contrato (design §3, addendum Q1) ----------------------------
@@ -243,6 +249,76 @@ type SyncOpencodeResponse struct {
 	Sessions []string `json:"sessions"`
 }
 
+// --- DTOs de Fase 3A: Sprints SCRUM y Búsqueda FTS5 (ADR-0019) -------------
+
+// StartSprintRequest es el body de POST /v1/sprints (REQ-S1).
+type StartSprintRequest struct {
+	ProjectName string `json:"project_name"`
+	RootPath    string `json:"root_path"`
+	Goal        string `json:"goal"`
+}
+
+// SprintResponse es la proyección HTTP de un sprint.
+type SprintResponse struct {
+	ID        int64      `json:"id"`
+	ProjectID int64      `json:"project_id"`
+	Goal      string     `json:"goal"`
+	Status    string     `json:"status"`
+	StartedAt *time.Time `json:"started_at"`
+	ClosedAt  *time.Time `json:"closed_at"`
+}
+
+// SprintSessionStatView es el desglose por sesión dentro de SprintReportResponse.
+type SprintSessionStatView struct {
+	SessionID int64   `json:"session_id"`
+	Model     string  `json:"model"`
+	CostUSD   float64 `json:"cost_usd"`
+	Requests  int64   `json:"requests"`
+}
+
+// SprintReportResponse es la response 200 de GET /v1/sprints/{id}/report (REQ-S3).
+type SprintReportResponse struct {
+	Sprint                   SprintResponse          `json:"sprint"`
+	ProjectName              string                  `json:"project_name"`
+	Requests                 int64                   `json:"requests"`
+	InputTokens              int64                   `json:"input_tokens"`
+	OutputTokens             int64                   `json:"output_tokens"`
+	CachedTokens             int64                   `json:"cached_tokens"`
+	CacheWriteTokens         int64                   `json:"cache_write_tokens"`
+	CostUSD                  float64                 `json:"cost_usd"`
+	CacheHitRate             float64                 `json:"cache_hit_rate"`
+	InputOutputRatio         float64                 `json:"input_output_ratio"`
+	EstimatedCacheSavingsUSD float64                 `json:"estimated_cache_savings_usd"`
+	BySession                []SprintSessionStatView `json:"by_session"`
+	PromotedCount            int                     `json:"promoted_count"`
+	ArchivedCount            int                     `json:"archived_count"`
+	ActiveMemoriesCount      int                     `json:"active_memories_count"`
+}
+
+// CloseSprintResponse es la response 200 de POST /v1/sprints/{id}/close (REQ-S1/M2).
+type CloseSprintResponse struct {
+	Sprint      SprintResponse       `json:"sprint"`
+	PromotedIDs []int64              `json:"promoted_ids"`
+	ArchivedIDs []int64              `json:"archived_ids"`
+	KeptCount   int                  `json:"kept_count"`
+	Report      SprintReportResponse `json:"report"`
+}
+
+// SearchMemoryHitView es un resultado rankeado por BM25 × vitality (REQ-M3).
+type SearchMemoryHitView struct {
+	Memory   MemoryView `json:"memory"`
+	Score    float64    `json:"score"`
+	BM25     float64    `json:"bm25"`
+	Vitality float64    `json:"vitality"`
+}
+
+// SearchMemoriesResponse es la response 200 de GET /v1/memories/search (REQ-M3).
+type SearchMemoriesResponse struct {
+	Query string                `json:"query"`
+	Hits  []SearchMemoryHitView `json:"hits"`
+	Total int                   `json:"total"`
+}
+
 // --- envelope de GET /v1/context (addendum Q1, RF-6) -----------------------
 
 // ContextEnvelope es la reinyección de contexto (design §3 endpoint 5,
@@ -288,34 +364,67 @@ type EnvelopeItem struct {
 // nota; 8000 chars dejan margen para el JSON del resto del envelope.
 const maxEnvelopeContent = 8000
 
-// envelopeFromMemory arma el envelope de reinyección desde la última nota
-// fact/session del proyecto (v0.1: 1 nota en dynamic, sin memorias
-// estables). El content llega ya redactado (se persiste redactado, RF-13)
-// y se trunca por rune (no por byte) para no partir caracteres UTF-8.
-func envelopeFromMemory(m store.Memory) ContextEnvelope {
-	content := truncateRunes(m.Content, maxEnvelopeContent,
-		"\n…(truncado: presupuesto de inyección ≤10k chars, addendum Q1)")
-	return ContextEnvelope{
-		Manifest: EnvelopeManifest{
-			Count: 1,
-			Notes: []EnvelopeManifestNote{{
+// envelopeFromBundle arma el envelope cache-aware (Stable = project,
+// Dynamic = última nota de sesión) respetando el presupuesto ≤10k chars y
+// marcando en Reasons cualquier memoria sospechosa de prompt injection.
+func envelopeFromBundle(b memory.ContextBundle) ContextEnvelope {
+	const truncSuffix = "\n…(truncado: presupuesto de inyección ≤10k chars, addendum Q1)"
+	stableBudget := 4500
+	dynamicBudget := maxEnvelopeContent
+	if len(b.Stable) > 0 {
+		dynamicBudget = 3500
+	}
+
+	notes := make([]EnvelopeManifestNote, 0, len(b.Stable)+len(b.Dynamic))
+	reasons := []string{"contexto de la sesión anterior (RF-6)"}
+	if len(b.Stable) > 0 {
+		reasons = append(reasons, "memorias estables de proyecto (cache-aware, REQ-SEC1)")
+	}
+
+	appendItems := func(mems []store.Memory, budget int) []EnvelopeItem {
+		out := make([]EnvelopeItem, 0, len(mems))
+		if len(mems) == 0 {
+			return out
+		}
+		perItem := budget / len(mems)
+		if perItem < 200 {
+			perItem = 200
+		}
+		for _, m := range mems {
+			content := truncateRunes(m.Content, perItem, truncSuffix)
+			notes = append(notes, EnvelopeManifestNote{
 				ID:        m.ID,
 				SessionID: m.SessionID,
 				Type:      m.Type,
 				Scope:     m.Scope,
 				Source:    m.Source,
 				CreatedAt: m.CreatedAt,
-			}},
-			Reasons: []string{"contexto de la sesión anterior (RF-6)"},
+			})
+			if memory.HasTag(m.Tags, memory.TagInjectionSuspect) || memory.InspectContent(m.Content).Suspect {
+				reasons = append(reasons, fmt.Sprintf("memory#%d:%s", m.ID, memory.TagInjectionSuspect))
+			}
+			out = append(out, EnvelopeItem{
+				ID:        m.ID,
+				SessionID: m.SessionID,
+				Content:   content,
+				CreatedAt: m.CreatedAt,
+			})
+		}
+		return out
+	}
+
+	stableItems := appendItems(b.Stable, stableBudget)
+	dynamicItems := appendItems(b.Dynamic, dynamicBudget)
+
+	return ContextEnvelope{
+		Manifest: EnvelopeManifest{
+			Count:   len(notes),
+			Notes:   notes,
+			Reasons: reasons,
 		},
-		Stable: []EnvelopeItem{},
-		Dynamic: []EnvelopeItem{{
-			ID:        m.ID,
-			SessionID: m.SessionID,
-			Content:   content,
-			CreatedAt: m.CreatedAt,
-		}},
-		Format: "markdown",
+		Stable:  stableItems,
+		Dynamic: dynamicItems,
+		Format:  "markdown",
 	}
 }
 
@@ -471,12 +580,12 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	m, err := s.deps.Memory.LatestContext(r.Context(), project.ID)
+	bundle, err := s.deps.Memory.Context(r.Context(), project.ID)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, envelopeFromMemory(m))
+	writeJSON(w, http.StatusOK, envelopeFromBundle(bundle))
 }
 
 // handleSaveMemory responde POST /v1/memories (endpoint 6, RF-12): resuelve
@@ -884,4 +993,192 @@ func statsResponse(st store.Stats) StatsResponse {
 		})
 	}
 	return out
+}
+
+// --- handlers de Fase 3A: Sprints SCRUM y Búsqueda FTS5 (ADR-0019) --------
+
+func (s *Server) requireSprints(w http.ResponseWriter) bool {
+	if s.deps.Sprints == nil {
+		writeErrorf(w, http.StatusServiceUnavailable, "unavailable", "servicio de sprints no configurado")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleStartSprint(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSprints(w) {
+		return
+	}
+	var req StartSprintRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	sp, err := s.deps.Sprints.Start(r.Context(), req.ProjectName, req.RootPath, req.Goal)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sprintResponse(sp))
+}
+
+func (s *Server) handleActiveSprint(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSprints(w) {
+		return
+	}
+	rootPath := r.URL.Query().Get("root_path")
+	sp, err := s.deps.Sprints.Active(r.Context(), rootPath)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sprintResponse(sp))
+}
+
+func (s *Server) handleCloseSprint(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSprints(w) {
+		return
+	}
+	id, err := pathID(r)
+	if err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "%v", err)
+		return
+	}
+	res, err := s.deps.Sprints.Close(r.Context(), id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, CloseSprintResponse{
+		Sprint:      sprintResponse(res.Sprint),
+		PromotedIDs: res.PromotedIDs,
+		ArchivedIDs: res.ArchivedIDs,
+		KeptCount:   res.KeptCount,
+		Report:      sprintReportResponse(res.Report),
+	})
+}
+
+func (s *Server) handleSprintReport(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSprints(w) {
+		return
+	}
+	id, err := pathID(r)
+	if err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "%v", err)
+		return
+	}
+	rep, err := s.deps.Sprints.Report(r.Context(), id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sprintReportResponse(rep))
+}
+
+func (s *Server) handleSearchMemories(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	queryText := q.Get("q")
+
+	var projectID *int64
+	if raw := q.Get("project_id"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "project_id inválido: %q", raw)
+			return
+		}
+		if _, err := s.deps.Projects.ProjectByID(r.Context(), id); err != nil {
+			writeError(w, err)
+			return
+		}
+		projectID = &id
+	}
+
+	limit := 0
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "limit inválido: %q", raw)
+			return
+		}
+		limit = n
+	}
+
+	results, err := s.deps.Memory.Search(r.Context(), store.MemorySearchQuery{
+		Query:     queryText,
+		ProjectID: projectID,
+		Limit:     limit,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	hits := make([]SearchMemoryHitView, 0, len(results))
+	for _, rItem := range results {
+		tags := rItem.Memory.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		hits = append(hits, SearchMemoryHitView{
+			Memory: MemoryView{
+				ID:            rItem.Memory.ID,
+				ProjectID:     rItem.Memory.ProjectID,
+				SessionID:     rItem.Memory.SessionID,
+				Type:          rItem.Memory.Type,
+				Scope:         rItem.Memory.Scope,
+				Source:        rItem.Memory.Source,
+				Content:       rItem.Memory.Content,
+				Tags:          tags,
+				CreatedAt:     rItem.Memory.CreatedAt,
+				InvalidatedAt: rItem.Memory.InvalidatedAt,
+			},
+			Score:    round6(rItem.Score),
+			BM25:     round6(rItem.BM25),
+			Vitality: round6(rItem.Vitality),
+		})
+	}
+	writeJSON(w, http.StatusOK, SearchMemoriesResponse{
+		Query: queryText,
+		Hits:  hits,
+		Total: len(hits),
+	})
+}
+
+func sprintResponse(sp store.Sprint) SprintResponse {
+	return SprintResponse{
+		ID:        sp.ID,
+		ProjectID: sp.ProjectID,
+		Goal:      sp.Goal,
+		Status:    sp.Status,
+		StartedAt: sp.StartedAt,
+		ClosedAt:  sp.ClosedAt,
+	}
+}
+
+func sprintReportResponse(rep store.SprintReport) SprintReportResponse {
+	bySession := make([]SprintSessionStatView, 0, len(rep.BySession))
+	for _, ss := range rep.BySession {
+		bySession = append(bySession, SprintSessionStatView{
+			SessionID: ss.SessionID,
+			Model:     ss.Model,
+			CostUSD:   round6(ss.CostUSD),
+			Requests:  ss.Requests,
+		})
+	}
+	return SprintReportResponse{
+		Sprint:                   sprintResponse(rep.Sprint),
+		ProjectName:              rep.ProjectName,
+		Requests:                 rep.Requests,
+		InputTokens:              rep.InputTokens,
+		OutputTokens:             rep.OutputTokens,
+		CachedTokens:             rep.CachedTokens,
+		CacheWriteTokens:         rep.CacheWriteTokens,
+		CostUSD:                  round6(rep.CostUSD),
+		CacheHitRate:             rep.CacheHitRate,
+		InputOutputRatio:         round6(rep.InputOutputRatio),
+		EstimatedCacheSavingsUSD: round6(rep.EstimatedCacheSavingsUSD),
+		BySession:                bySession,
+		PromotedCount:            rep.PromotedCount,
+		ArchivedCount:            rep.ArchivedCount,
+		ActiveMemoriesCount:      rep.ActiveMemoriesCount,
+	}
 }

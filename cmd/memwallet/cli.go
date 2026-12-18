@@ -35,6 +35,7 @@ import (
 	"memwallet/internal/opencode"
 	"memwallet/internal/paths"
 	"memwallet/internal/redact"
+	"memwallet/internal/sprint"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -81,6 +82,12 @@ Uso:
   memwallet context preview --project <id>     dry-run del envelope EXACTO que inyectaría el shim (Q3)
   memwallet memory list [--project <id>] [--session <id>] [--type <t>] [--scope <s>] [--limit <n>]
                                                lista memorias (RF-12)
+  memwallet memory search <query> [--project <id>] [--limit <n>]
+                                               búsqueda FTS5 BM25 × vitalidad (REQ-M3)
+  memwallet sprint start <objetivo>            abre un sprint SCRUM para el proyecto actual (REQ-S1)
+  memwallet sprint status                      estado + burndown del sprint activo (REQ-S3)
+  memwallet sprint close [--id <id>]           cierra sprint con retrospectiva automática (REQ-M2)
+  memwallet sprint report [--id <id>]          reporte burndown y ahorro de caché (REQ-S3)
   memwallet connect opencode                   instala el shim en los plugins de opencode (RF-9)
   memwallet hooks install|uninstall            instala/revierte el hook SessionEnd de Claude Code (RF-14)
   memwallet sync claude [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
@@ -144,6 +151,8 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		err = cmdContext(ctx, args[1:], newClient(), stdout)
 	case "memory":
 		err = cmdMemory(ctx, args[1:], newClient(), stdout)
+	case "sprint":
+		err = cmdSprint(ctx, args[1:], newClient(), stdout)
 	case "connect":
 		err = cmdConnect(args[1:], stdout)
 	case "hooks":
@@ -246,6 +255,12 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Logger:   logger,
 	})
 	opencodeScanner := opencode.NewScanner(opencode.ScannerDeps{Syncer: opencodeSyncer, Logger: logger})
+	sprintSvc := sprint.New(sprint.Deps{
+		Sprints:  store.NewSprintRepo(st.DB()),
+		Memories: store.NewMemoryRepo(st.DB()),
+		Projects: store.NewProjectRepo(st.DB()),
+		Pricing:  pricing,
+	})
 	srv := daemon.New(daemon.Deps{
 		Store:           st,
 		Sessions:        store.NewSessionRepo(st.DB()),
@@ -256,6 +271,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Memory:          memSvc,
 		Scanner:         scanner,
 		OpencodeScanner: opencodeScanner,
+		Sprints:         sprintSvc,
 	})
 	registerClaudeHooks(srv, hooksClaudeEnabled(f.hooksClaude), logger, syncer)
 	if err := srv.Start(daemon.DefaultAddr); err != nil {
@@ -594,13 +610,24 @@ func cmdContext(ctx context.Context, args []string, c *daemon.Client, stdout io.
 	return nil
 }
 
-// --- memory list -----------------------------------------------------------
+// --- memory list / search --------------------------------------------------
 
-// cmdMemory despacha `memwallet memory` (v0.1: solo `list`).
+// cmdMemory despacha `memwallet memory list|search`.
 func cmdMemory(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
-	if len(args) == 0 || args[0] != "list" {
-		return errors.New("memory: uso: memwallet memory list [filtros]")
+	if len(args) == 0 {
+		return errors.New("memory: uso: memwallet memory list|search <args>")
 	}
+	switch args[0] {
+	case "list":
+		return cmdMemoryList(ctx, args[1:], c, stdout)
+	case "search":
+		return cmdMemorySearch(ctx, args[1:], c, stdout)
+	default:
+		return errors.New("memory: uso: memwallet memory list|search <args>")
+	}
+}
+
+func cmdMemoryList(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
 	fs := flag.NewFlagSet("memory list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	projectID := fs.Int64("project", 0, "filtrar por proyecto")
@@ -608,7 +635,7 @@ func cmdMemory(ctx context.Context, args []string, c *daemon.Client, stdout io.W
 	mType := fs.String("type", "", "fact|pattern|lesson|decision")
 	mScope := fs.String("scope", "", "project|sprint|session")
 	limit := fs.Int("limit", 0, "límite de resultados (default 20)")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("memory list: %w", err)
 	}
 
@@ -625,6 +652,124 @@ func cmdMemory(ctx context.Context, args []string, c *daemon.Client, stdout io.W
 	}
 	fmt.Fprint(stdout, daemon.RenderMemoryList(list, 120))
 	return nil
+}
+
+func cmdMemorySearch(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	fs := flag.NewFlagSet("memory search", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	projectID := fs.Int64("project", 0, "filtrar por proyecto")
+	limit := fs.Int("limit", 0, "límite de resultados (default 20)")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("memory search: %w", err)
+	}
+	if fs.NArg() == 0 {
+		return errors.New("memory search: falta la consulta (uso: memwallet memory search \"query\")")
+	}
+	var pid *int64
+	if *projectID > 0 {
+		pid = projectID
+	}
+	res, err := c.SearchMemories(ctx, fs.Arg(0), pid, *limit)
+	if err != nil {
+		return fmt.Errorf("memory search: %w", err)
+	}
+	fmt.Fprint(stdout, daemon.RenderSearchResults(res, 120))
+	return nil
+}
+
+// --- sprint (Fase 3A: SCRUM + Token Burndown, REQ-S1..S3) ------------------
+
+func cmdSprint(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("sprint: uso: memwallet sprint start|status|close|report")
+	}
+	switch args[0] {
+	case "start":
+		if len(args) < 2 || args[1] == "" {
+			return errors.New("sprint start: falta el objetivo (uso: memwallet sprint start \"objetivo\")")
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("sprint start: cwd: %w", err)
+		}
+		sp, err := c.StartSprint(ctx, daemon.StartSprintRequest{
+			ProjectName: filepath.Base(cwd),
+			RootPath:    cwd,
+			Goal:        args[1],
+		})
+		if err != nil {
+			return fmt.Errorf("sprint start: %w", err)
+		}
+		fmt.Fprintf(stdout, "sprint #%d iniciado (%s): %s\n", sp.ID, sp.Status, sp.Goal)
+		return nil
+	case "status":
+		sp, err := resolveActiveSprintForCwd(ctx, c)
+		if err != nil {
+			var apiErr *daemon.APIError
+			if errors.As(err, &apiErr) && apiErr.Code == "not_found" {
+				fmt.Fprintln(stdout, "sin sprint activo para este proyecto")
+				return nil
+			}
+			return fmt.Errorf("sprint status: %w", err)
+		}
+		rep, err := c.SprintReport(ctx, sp.ID)
+		if err != nil {
+			return fmt.Errorf("sprint status: %w", err)
+		}
+		fmt.Fprint(stdout, daemon.RenderSprintReport(rep))
+		return nil
+	case "close":
+		id, err := parseSprintIDOrActive(ctx, args[1:], "sprint close", c)
+		if err != nil {
+			return err
+		}
+		res, err := c.CloseSprint(ctx, id)
+		if err != nil {
+			return fmt.Errorf("sprint close: %w", err)
+		}
+		fmt.Fprintf(stdout, "sprint #%d cerrado (promovidas=%d, archivadas=%d, conservadas=%d)\n\n",
+			res.Sprint.ID, len(res.PromotedIDs), len(res.ArchivedIDs), res.KeptCount)
+		fmt.Fprint(stdout, daemon.RenderSprintReport(res.Report))
+		return nil
+	case "report":
+		id, err := parseSprintIDOrActive(ctx, args[1:], "sprint report", c)
+		if err != nil {
+			return err
+		}
+		rep, err := c.SprintReport(ctx, id)
+		if err != nil {
+			return fmt.Errorf("sprint report: %w", err)
+		}
+		fmt.Fprint(stdout, daemon.RenderSprintReport(rep))
+		return nil
+	default:
+		return errors.New("sprint: uso: memwallet sprint start|status|close|report")
+	}
+}
+
+func resolveActiveSprintForCwd(ctx context.Context, c *daemon.Client) (daemon.SprintResponse, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return daemon.SprintResponse{}, err
+	}
+	return c.ActiveSprint(ctx, cwd)
+}
+
+func parseSprintIDOrActive(ctx context.Context, args []string, cmdName string, c *daemon.Client) (int64, error) {
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	id := fs.Int64("id", 0, "id del sprint (default: sprint activo del cwd)")
+	if err := fs.Parse(args); err != nil {
+		return 0, fmt.Errorf("%s: %w", cmdName, err)
+	}
+	if *id > 0 {
+		return *id, nil
+	}
+	sp, err := resolveActiveSprintForCwd(ctx, c)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", cmdName, err)
+	}
+	return sp.ID, nil
 }
 
 // --- connect opencode ------------------------------------------------------

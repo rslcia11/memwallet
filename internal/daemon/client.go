@@ -277,3 +277,49 @@ func (c *Client) SyncOpencode(ctx context.Context, req SyncOpencodeRequest) (Syn
 	err := c.do(ctx, http.MethodPost, "/v1/sync/opencode", req, &out)
 	return out, err
 }
+
+// StartSprint implementa POST /v1/sprints (REQ-S1).
+func (c *Client) StartSprint(ctx context.Context, req StartSprintRequest) (SprintResponse, error) {
+	var out SprintResponse
+	err := c.do(ctx, http.MethodPost, "/v1/sprints", req, &out)
+	return out, err
+}
+
+// ActiveSprint implementa GET /v1/sprints/active?root_path= (REQ-S1).
+func (c *Client) ActiveSprint(ctx context.Context, rootPath string) (SprintResponse, error) {
+	var out SprintResponse
+	path := "/v1/sprints/active?root_path=" + url.QueryEscape(rootPath)
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// CloseSprint implementa POST /v1/sprints/{id}/close (REQ-S1, REQ-M2).
+func (c *Client) CloseSprint(ctx context.Context, id int64) (CloseSprintResponse, error) {
+	var out CloseSprintResponse
+	path := "/v1/sprints/" + strconv.FormatInt(id, 10) + "/close"
+	err := c.do(ctx, http.MethodPost, path, nil, &out)
+	return out, err
+}
+
+// SprintReport implementa GET /v1/sprints/{id}/report (REQ-S3).
+func (c *Client) SprintReport(ctx context.Context, id int64) (SprintReportResponse, error) {
+	var out SprintReportResponse
+	path := "/v1/sprints/" + strconv.FormatInt(id, 10) + "/report"
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// SearchMemories implementa GET /v1/memories/search (REQ-M3).
+func (c *Client) SearchMemories(ctx context.Context, query string, projectID *int64, limit int) (SearchMemoriesResponse, error) {
+	params := url.Values{}
+	params.Set("q", query)
+	if projectID != nil {
+		params.Set("project_id", strconv.FormatInt(*projectID, 10))
+	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	var out SearchMemoriesResponse
+	err := c.do(ctx, http.MethodGet, "/v1/memories/search?"+params.Encode(), nil, &out)
+	return out, err
+}

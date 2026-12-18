@@ -18,6 +18,7 @@ import (
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/redact"
+	"memwallet/internal/sprint"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -50,6 +51,12 @@ func depsForStore(t *testing.T, st *store.Store) (daemon.Deps, wallet.Pricing) {
 	// redactor real (seam #2, ADR-0006) y los repos concretos del store.
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	sprintSvc := sprint.New(sprint.Deps{
+		Sprints:  store.NewSprintRepo(st.DB()),
+		Memories: store.NewMemoryRepo(st.DB()),
+		Projects: store.NewProjectRepo(st.DB()),
+		Pricing:  pricing,
+	})
 	return daemon.Deps{
 		Store:           st,
 		Sessions:        store.NewSessionRepo(st.DB()),
@@ -59,6 +66,7 @@ func depsForStore(t *testing.T, st *store.Store) (daemon.Deps, wallet.Pricing) {
 		Pricer:          wallet.NewPricer(pricing),
 		Memory:          memSvc,
 		OpencodeScanner: &stubOpencodeScanner{},
+		Sprints:         sprintSvc,
 	}, pricing
 }
 

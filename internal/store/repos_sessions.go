@@ -55,15 +55,25 @@ func (r *SessionRepo) CreateSession(ctx context.Context, p CreateSessionParams) 
 		return Session{}, fmt.Errorf("store: upsert proyecto %q: %w", p.RootPath, err)
 	}
 
+	sprintID := p.SprintID
+	if sprintID == nil {
+		sid, sErr := activeSprintIDForProject(ctx, r.db, projectID)
+		if sErr != nil {
+			return Session{}, fmt.Errorf("store: buscar sprint activo proyecto %d: %w", projectID, sErr)
+		}
+		sprintID = sid
+	}
+
 	var sess Session
 	sess.ProjectID = projectID
+	sess.SprintID = sprintID
 	sess.Agent = p.Agent
 	sess.Model = p.Model
 	sess.ExternalID = p.ExternalID
 	sess.StartedAt = started
 	err = r.db.QueryRowContext(ctx, `
-		INSERT INTO sessions (project_id, agent, model, external_id, started_at) VALUES (?, ?, ?, ?, ?)
-		RETURNING id`, projectID, p.Agent, p.Model, p.ExternalID, encodeTime(started)).Scan(&sess.ID)
+		INSERT INTO sessions (project_id, sprint_id, agent, model, external_id, started_at) VALUES (?, ?, ?, ?, ?, ?)
+		RETURNING id`, projectID, sprintID, p.Agent, p.Model, p.ExternalID, encodeTime(started)).Scan(&sess.ID)
 	if err != nil {
 		if isUniqueConstraint(err) && p.ExternalID != nil {
 			if _, err2 := r.SessionByExternalID(ctx, *p.ExternalID); err2 == nil {
@@ -182,10 +192,14 @@ func (r *SessionRepo) CloseSession(ctx context.Context, id int64, note string) (
 		return noteRow, nil
 	}
 	var mID int64
+	sprintID, sErr := activeSprintIDForProject(ctx, r.db, projectID)
+	if sErr != nil {
+		return ContextNote{}, fmt.Errorf("store: sprint activo para nota: %w", sErr)
+	}
 	err = r.db.QueryRowContext(ctx, `
-		INSERT INTO memories (project_id, session_id, type, scope, source, content, created_at)
-		VALUES (?, ?, 'fact', 'session', 'shim', ?, ?)
-		RETURNING id`, projectID, id, note, encodeTime(now)).Scan(&mID)
+		INSERT INTO memories (project_id, session_id, sprint_id, type, scope, source, content, created_at)
+		VALUES (?, ?, ?, 'fact', 'session', 'shim', ?, ?)
+		RETURNING id`, projectID, id, sprintID, note, encodeTime(now)).Scan(&mID)
 	if err != nil {
 		return ContextNote{}, fmt.Errorf("store: guardar nota de contexto: %w", err)
 	}
