@@ -42,12 +42,14 @@ type Signal struct {
 
 // Episode agrupa el resultado estructurado del análisis de fricción de una traza.
 type Episode struct {
-	Detected    bool     `json:"detected"`
-	Kind        string   `json:"kind"`
-	Severity    string   `json:"severity"`
-	Summary     string   `json:"summary"`
-	SignalCount int      `json:"signal_count"`
-	Signals     []Signal `json:"signals"`
+	Detected      bool     `json:"detected"`
+	Kind          string   `json:"kind"`
+	Severity      string   `json:"severity"`
+	Summary       string   `json:"summary"`
+	FrictionScore float64  `json:"friction_score"`
+	Resolved      bool     `json:"resolved"`
+	SignalCount   int      `json:"signal_count"`
+	Signals       []Signal `json:"signals"`
 }
 
 // Config define los umbrales configurables del detector de fricción.
@@ -147,6 +149,24 @@ func (d *Detector) Analyze(events []ToolEvent) Episode {
 
 	var signals []Signal
 
+	lastErrorIdx := -1
+	sawEditAfterError := false
+	hasResolvedErrorCycle := false
+	for i, ev := range events {
+		if ev.IsError {
+			lastErrorIdx = i
+			sawEditAfterError = false
+			continue
+		}
+		if lastErrorIdx >= 0 {
+			if isEditTool(ev.ToolName) {
+				sawEditAfterError = true
+			} else if sawEditAfterError {
+				hasResolvedErrorCycle = true
+			}
+		}
+	}
+
 	// 1. Errores repetidos por firma normalizada.
 	errCounts := map[string]int{}
 	errOrder := make([]string, 0)
@@ -163,8 +183,12 @@ func (d *Detector) Analyze(events []ToolEvent) Episode {
 		}
 		errCounts[sig]++
 	}
+	errThreshold := d.cfg.RepeatedErrorThreshold
+	if hasResolvedErrorCycle && errThreshold > 2 {
+		errThreshold = 2
+	}
 	for _, sig := range errOrder {
-		if c := errCounts[sig]; c >= d.cfg.RepeatedErrorThreshold {
+		if c := errCounts[sig]; c >= errThreshold {
 			signals = append(signals, Signal{
 				Kind:      KindRepeatedError,
 				Count:     c,
@@ -255,12 +279,23 @@ func (d *Detector) Analyze(events []ToolEvent) Episode {
 	totalCount := 0
 	distinctKinds := map[Kind]bool{}
 	maxSingle := 0
+	score := 0.0
 	details := make([]string, 0, len(signals))
 	for _, s := range signals {
 		totalCount += s.Count
 		distinctKinds[s.Kind] = true
 		if s.Count > maxSingle {
 			maxSingle = s.Count
+		}
+		switch s.Kind {
+		case KindRepeatedError:
+			score += float64(s.Count)
+		case KindEditRollback, KindConsecutiveFailures:
+			score += 0.75 * float64(s.Count)
+		case KindSearchThrashing:
+			score += 0.5 * float64(s.Count)
+		default:
+			score += 0.5 * float64(s.Count)
 		}
 		details = append(details, s.Detail)
 	}
@@ -272,13 +307,16 @@ func (d *Detector) Analyze(events []ToolEvent) Episode {
 	if len(distinctKinds) >= 2 || maxSingle >= 5 || totalCount >= 7 {
 		severity = "high"
 	}
+	resolved := lastErrorIdx >= 0 && len(events)-1 > lastErrorIdx
 
 	return Episode{
-		Detected:    true,
-		Kind:        "friction",
-		Severity:    severity,
-		Summary:     strings.Join(details, "; "),
-		SignalCount: len(signals),
-		Signals:     signals,
+		Detected:      true,
+		Kind:          "friction",
+		Severity:      severity,
+		Summary:       strings.Join(details, "; "),
+		FrictionScore: score,
+		Resolved:      resolved,
+		SignalCount:   len(signals),
+		Signals:       signals,
 	}
 }

@@ -115,6 +115,25 @@ func TestService_ContradictionResolutionSupersedeAndHistory(t *testing.T) {
 		t.Fatalf("fail-soft esperado, got (%+v, %v)", errRes, err)
 	}
 
+	// Caso 2b: relación unrelated/independent con alta confianza (0.95) deja memorias activas intactas (REQ-C1).
+	svc.WithJudge(&fakeJudge{judgment: Judgment{Relation: RelationUnrelated, Confidence: 0.95}})
+	unrelRes, err := svc.SaveMemoryAndResolve(ctx, store.SaveMemoryParams{
+		ProjectID: proj.ID,
+		Type:      "fact",
+		Scope:     "project",
+		Source:    "manual",
+		Content:   "persistencia auditoría mantiene métricas separadas",
+	})
+	if err != nil {
+		t.Fatalf("SaveMemoryAndResolve unrelated: %v", err)
+	}
+	if len(unrelRes.SupersededIDs) != 0 {
+		t.Fatalf("relación unrelated no debía invalidar ninguna memoria: %+v", unrelRes.SupersededIDs)
+	}
+	if stillActive, aErr := svc.MemoryByID(ctx, oldMem.ID); aErr != nil || stillActive.InvalidatedAt != nil {
+		t.Fatalf("oldMem debía seguir activa tras unrelated: (%+v, %v)", stillActive, aErr)
+	}
+
 	// Caso 3: contradicción con confianza alta (>=0.75) invalida la previa coincidente en FTS5.
 	svc.WithJudge(&fakeJudge{judgment: Judgment{Relation: RelationContradicts, Confidence: 0.90}})
 	newRes, err := svc.SaveMemoryAndResolve(ctx, store.SaveMemoryParams{

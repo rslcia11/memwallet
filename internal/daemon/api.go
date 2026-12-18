@@ -1376,6 +1376,7 @@ func (s *Server) handleAnalyzeEpisodes(w http.ResponseWriter, r *http.Request) {
 		Summary:     ep.Summary,
 		SignalCount: ep.SignalCount,
 		SignalsJSON: string(sigBytes),
+		Resolved:    ep.Resolved,
 	})
 	if err != nil {
 		writeError(w, err)

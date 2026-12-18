@@ -1,7 +1,7 @@
 # DAG state — fase3b-friccion-contradicciones
-# Actualizado 2026-12-18 tras sdd-apply en modo hybrid (openspec + engram).
+# Archivado 2026-12-18 en modo hybrid (openspec + engram).
 id: fase3b-friccion-contradicciones
-status: applied
+status: archived
 
 phases:
   exploration: done
@@ -10,5 +10,5 @@ phases:
   design:      done
   tasks:       done
   apply:       done
-  verify:      pending
-  archive:     pending
+  verify:      done
+  archive:     done

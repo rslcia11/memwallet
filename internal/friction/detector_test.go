@@ -111,3 +111,25 @@ func TestDetector_AnalyzeSignals(t *testing.T) {
 		})
 	}
 }
+
+func TestDetector_ResolvedErrorCycleWithScore(t *testing.T) {
+	det := New(DefaultConfig())
+	ep := det.Analyze([]ToolEvent{
+		{ToolName: "Bash", Target: "go test ./...", IsError: true, ErrorText: "undefined: Foo"},
+		{ToolName: "Bash", Target: "go test ./...", IsError: true, ErrorText: "undefined: Foo"},
+		{ToolName: "Edit", Target: "internal/foo/foo.go"},
+		{ToolName: "Bash", Target: "go test ./...", IsError: false},
+	})
+	if !ep.Detected {
+		t.Fatalf("esperaba episodio detectado en ciclo resuelto 2x error + edit + pass: %+v", ep)
+	}
+	if !ep.Resolved {
+		t.Fatalf("esperaba Resolved=true tras reanudar ejecución limpia: %+v", ep)
+	}
+	if ep.FrictionScore < 2.0 {
+		t.Fatalf("FrictionScore = %.2f, want >= 2.0", ep.FrictionScore)
+	}
+	if len(ep.Signals) == 0 || ep.Signals[0].Kind != KindRepeatedError {
+		t.Fatalf("Signals inesperadas: %+v", ep.Signals)
+	}
+}
