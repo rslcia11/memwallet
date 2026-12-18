@@ -31,6 +31,6 @@ Nunca ejecutar `go build` tras cambios sin pedido explícito del usuario (regla 
 
 ## Estado del proyecto
 
-- Fase de validación completada (requisitos MoSCoW + stack validado con evidencia)
-- Roadmap: Fase 0 fundación → Fase 1 v0.1 (daemon + wallet + memoria mínima) → Fase 2 experimento dogfooding
-- SDD: cambio activo `sprint-1-wallet` (ver sección 12 del DOCUMENTO_MAESTRO para el protocolo de auditoría)
+- Fase 0 (fundación) y Fase 1 (`sprint-1-wallet`, v0.1) completas y archivadas
+- Fase 2 (dogfooding + MCP server ADR-0017 + hardening SOTA ADR-0018) lista para cierre; siguiente: Fase 3 ("El cerebro": sprints SCRUM, fricción, extractor, decay y anti-poisoning)
+- Snapshot más reciente: `docs/estado-2026-12-18.md` (ver sección 12 del `DOCUMENTO_MAESTRO.md` para el protocolo de auditoría)

@@ -216,13 +216,14 @@ func (s *Syncer) addTurn(ctx context.Context, sessionID string, sessID int64, tu
 	}
 
 	if _, err := s.requests.AddRequest(ctx, store.AddRequestParams{
-		SessionID:    sessID,
-		TS:           turn.Timestamp, // G1 (T-5, SC-8): día REAL del turno
-		InputTokens:  int64(u.Input),
-		OutputTokens: int64(u.Output),
-		CachedTokens: int64(u.Cached),
-		CostUSD:      costUSD,
-		CacheHit:     u.Cached > 0,
+		SessionID:        sessID,
+		TS:               turn.Timestamp, // G1 (T-5, SC-8): día REAL del turno
+		InputTokens:      int64(u.Input),
+		OutputTokens:     int64(u.Output),
+		CachedTokens:     int64(u.Cached),
+		CacheWriteTokens: int64(u.CacheWrite),
+		CostUSD:          costUSD,
+		CacheHit:         u.Cached > 0,
 	}); err != nil {
 		s.logf("sesión %s: turno %s no registrado: %v", sessionID, turn.RequestID, err)
 	}

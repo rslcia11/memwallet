@@ -10,6 +10,7 @@ coverage.*
 
 # Local data (proyectos del usuario)
 .memwallet/
+.rtfm/
 *.db
 *.db-journal
 *.db-wal

@@ -156,7 +156,7 @@ async function get(path) {
 
 // renderEnvelope arma el texto EXACTO que se inyecta en la sesión (Q3:
 // el CLI `memwallet context preview` imprime este MISMO texto — espejo
-// de cmd/memwallet/cli.go renderContextEnvelope, ADR-0007).
+// de internal/daemon/render.go RenderContextEnvelope, ADR-0007/ADR-0017).
 function renderEnvelope(envelope) {
   if (!envelope || !Array.isArray(envelope.dynamic)) return ""
   const blocks = []
@@ -177,7 +177,7 @@ function renderEnvelope(envelope) {
 //             closed, idleTimer }
 //   daemonSessionID 0 = todavía no registrada en el daemon (registro LAZY:
 //   se crea en el primer mensaje con modelID).
-// lastTokens: Map<`${sessionID}/${messageID}`, {input, output, reasoning, cacheRead}>
+// lastTokens: Map<`${sessionID}/${messageID}`, {input, output, reasoning, cacheRead, cacheWrite}>
 //   deltas POR MENSAJE (los tokens de cada AssistantMessage crecen de
 //   forma monotónica durante el streaming; el delta por mensaje suma
 //   correcto en sesiones multi-mensaje, a diferencia del total por sesión).
@@ -195,6 +195,7 @@ function deltaTokens(messageKey, tokens) {
     output: tokens.output ?? 0,
     reasoning: tokens.reasoning ?? 0,
     cacheRead: tokens.cache?.read ?? 0,
+    cacheWrite: tokens.cache?.write ?? 0,
   }
   const last = lastTokens.get(messageKey)
   lastTokens.set(messageKey, cur)
@@ -204,6 +205,7 @@ function deltaTokens(messageKey, tokens) {
     output: Math.max(0, cur.output - last.output),
     reasoning: Math.max(0, cur.reasoning - last.reasoning),
     cacheRead: Math.max(0, cur.cacheRead - last.cacheRead),
+    cacheWrite: Math.max(0, cur.cacheWrite - last.cacheWrite),
   }
 }
 
@@ -296,16 +298,17 @@ async function reportTokens(client, entry, info) {
   const key = `${info.sessionID}/${info.id}`
   const d = deltaTokens(key, tokens)
   if (d.input + d.output <= 0) return
-  // input = remanente + cache read: opencode >= AI SDK v6 reporta
+  // input = remanente + cache read + cache write: opencode >= AI SDK v6 reporta
   // tokens.input como el remanente NO cacheado; el contrato del daemon
-  // exige el total inclusive (uncached + cached) — addendum 2026-08-10.
+  // exige el total inclusive (uncached + cached + cache_write) — ADR-0015.
   // output = Δ tokens.output SIN sumar reasoning (hotfix 2026-08-11):
   // completion_tokens ya incluye reasoning en OpenAI-compatible y
   // Anthropic; sumarlo es el doble conteo del bug #17566 de opencode v1.
   const body = {
-    input_tokens: d.input + d.cacheRead,
+    input_tokens: d.input + d.cacheRead + d.cacheWrite,
     output_tokens: d.output, // inclusive — el daemon factura output total
-    cached_tokens: d.cacheRead, // cache write NO se contabiliza en v0.1
+    cached_tokens: d.cacheRead,
+    cache_write_tokens: d.cacheWrite,
   }
   const resp = await post(`/v1/sessions/${entry.daemonSessionID}/requests`, body)
   if (!resp.ok && resp.status === 409 && entry.closed) {

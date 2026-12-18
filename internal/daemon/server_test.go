@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
@@ -234,6 +235,58 @@ func TestAddRequest(t *testing.T) {
 	})
 }
 
+// TestAddRequestCacheWrite verifica que cache_write_tokens en POST
+// /v1/sessions/{id}/requests factura a CacheWriteRate (ADR-0015) sin contar
+// como cache hit de lectura, y rechaza valores negativos con 422.
+func TestAddRequestCacheWrite(t *testing.T) {
+	srv, c := setupDaemon(t)
+	sess := mustCreateSession(t, c, daemon.CreateSessionRequest{
+		ProjectName: "anthropic-proj", RootPath: `C:\projects\anthropic`,
+		Agent: "claude-code", Model: "claude-opus-4-8",
+	})
+
+	// claude-opus-4-8: input $5, cache_read $0.50, cache_write $6.25, output $25
+	// uncached 50k*5 + cached 900k*0.50 + write 50k*6.25 + out 100k*25 = 3.5125
+	rr, err := c.AddRequest(context.Background(), sess.SessionID, daemon.AddRequestRequest{
+		InputTokens:      1_000_000,
+		OutputTokens:     100_000,
+		CachedTokens:     900_000,
+		CacheWriteTokens: 50_000,
+	})
+	if err != nil {
+		t.Fatalf("AddRequest() error = %v", err)
+	}
+	if rr.CostUSD == nil || !approx(*rr.CostUSD, 3.5125) {
+		t.Errorf("cost_usd = %v, want 3.5125 (cache_write a $6.25/MTok)", rr.CostUSD)
+	}
+	if !rr.CacheHit {
+		t.Error("cache_hit = false, want true (cached_tokens > 0)")
+	}
+
+	// Solo cache_write sin cache_read → cache_hit = false.
+	rr2, err := c.AddRequest(context.Background(), sess.SessionID, daemon.AddRequestRequest{
+		InputTokens:      100_000,
+		CacheWriteTokens: 100_000,
+	})
+	if err != nil {
+		t.Fatalf("AddRequest(solo write) error = %v", err)
+	}
+	if rr2.CacheHit {
+		t.Error("cache_hit = true, want false cuando solo hay cache writes")
+	}
+	if rr2.CostUSD == nil || !approx(*rr2.CostUSD, 0.625) {
+		t.Errorf("cost_usd = %v, want 0.625", rr2.CostUSD)
+	}
+
+	// Negativo → 422 unprocessable.
+	status, _ := rawJSON(t, srv.Addr(), http.MethodPost,
+		"/v1/sessions/"+itoa(sess.SessionID)+"/requests",
+		daemon.AddRequestRequest{InputTokens: 10, CacheWriteTokens: -1})
+	if status != http.StatusUnprocessableEntity {
+		t.Errorf("status = %d, want 422 para cache_write_tokens negativo", status)
+	}
+}
+
 // TestAddRequestDefensaInputRemanente cubre la defensa en profundidad del
 // addendum 2026-08-10 (ADR-0007): el shim viejo reportaba input como
 // remanente NO cacheado (opencode ≥ AI SDK v6: inputTokens − cacheRead −
@@ -447,6 +500,32 @@ func TestContext(t *testing.T) {
 		env := httpErr(t, srv.Addr(), http.MethodGet, "/v1/context?root_path="+url.QueryEscape(`C:\no\existe`), nil)
 		if env.Error.Code != "not_found" {
 			t.Errorf("code = %q, want not_found", env.Error.Code)
+		}
+	})
+
+	t.Run("trunca notas largas por rune sin romper UTF-8 multi-byte", func(t *testing.T) {
+		s := mustCreateSession(t, c, daemon.CreateSessionRequest{
+			ProjectName: "utf8", RootPath: `C:\projects\utf8`,
+			Agent: "opencode", Model: "kimi-k3",
+		})
+		longNote := strings.Repeat("sesión-ñ—", 1200) // > 8000 runes con multi-byte UTF-8
+		mustCloseSession(t, c, s.SessionID, longNote)
+
+		env, err := c.LatestContext(context.Background(), `C:\projects\utf8`)
+		if err != nil {
+			t.Fatalf("LatestContext() error = %v", err)
+		}
+		got := env.Dynamic[0].Content
+		if !utf8.ValidString(got) {
+			t.Fatal("LatestContext() produjo UTF-8 inválido tras truncar")
+		}
+		const marker = "\n…(truncado: presupuesto de inyección ≤10k chars, addendum Q1)"
+		if !strings.HasSuffix(got, marker) {
+			t.Fatalf("falta sufijo de truncado en %q", got[len(got)-min(len(got), 80):])
+		}
+		prefix := strings.TrimSuffix(got, marker)
+		if rc := utf8.RuneCountInString(prefix); rc != 8000 {
+			t.Errorf("runes antes del sufijo = %d, want 8000", rc)
 		}
 	})
 }

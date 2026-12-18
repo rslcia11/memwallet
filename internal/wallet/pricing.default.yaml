@@ -58,19 +58,25 @@ models:
     estimate: false
     source_url: https://platform.claude.com/docs/en/about-claude/pricing
 
-  # claude-sonnet-5: INTRO pricing $2/$10 hasta 2026-08-31 (date_expires).
-  # cache_read NO publicado para la intro → fallback a input_per_mtok
-  # (documentado en ADR-0005). Al expirar la intro, el modelo se cobra
-  # NULL (fail-soft R4) hasta editar ~/.memwallet/pricing.yaml con la
-  # tarifa post-intro, por ejemplo:
-  #   date_effective: 2026-09-01
-  #   input_per_mtok: 3.00
-  #   output_per_mtok: 15.00
+  # claude-sonnet-5: ventana histórica intro hasta 2026-08-31 (date_expires
+  # exclusiva) + tarifa regular vigente desde 2026-08-31 con cache_read/write
+  # completos (evita que expire a ErrNoRate después de agosto 2026).
   - id: claude-sonnet-5
     provider: anthropic
     input_per_mtok: 2.00
     output_per_mtok: 10.00
     date_expires: 2026-08-31
+    estimate: false
+    source_url: https://platform.claude.com/docs/en/about-claude/pricing
+
+  - id: claude-sonnet-5
+    provider: anthropic
+    input_per_mtok: 2.00
+    output_per_mtok: 10.00
+    cache_read_per_mtok: 0.20
+    cache_write_per_mtok: 2.50         # write-5m (1.25x)
+    cache_write_1h_per_mtok: 4.00      # write-1h (2x)
+    date_effective: 2026-08-31
     estimate: false
     source_url: https://platform.claude.com/docs/en/about-claude/pricing
 

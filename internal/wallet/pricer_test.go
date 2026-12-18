@@ -251,19 +251,41 @@ models:
 }
 
 // TestPricerModelExpiradoSingleEntry verifica un modelo con una sola entrada
-// cuya date_expires ya pasó → ErrNoRate (el default usa claude-sonnet-5
-// intro; al expirar se cobra NULL hasta editar pricing.yaml).
+// cuya date_expires ya pasó → ErrNoRate (fail-soft R4), y que el default
+// vigente de claude-sonnet-5 sigue operando tras el fin de su ventana intro.
 func TestPricerModelExpiradoSingleEntry(t *testing.T) {
+	expPricing := parseTestPricing(t, `
+version: 1
+models:
+  - id: only-intro
+    provider: anthropic
+    input_per_mtok: 2.00
+    output_per_mtok: 10.00
+    date_expires: 2026-08-31
+`)
+	p := NewPricerAt(expPricing, func() time.Time {
+		return time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)
+	})
+	if _, err := p.Price("only-intro", Usage{Input: 1_000_000}); !errors.Is(err, ErrNoRate) {
+		t.Errorf("Price() error = %v, want ErrNoRate (entrada expirada → cost_usd NULL)", err)
+	}
+
 	defP, err := LoadDefaultPricing()
 	if err != nil {
 		t.Fatalf("LoadDefaultPricing() error = %v", err)
 	}
-	p := NewPricerAt(defP, func() time.Time {
-		return time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC) // intro expirada
+	defNow := NewPricerAt(defP, func() time.Time {
+		return time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	})
-	_, err = p.Price("claude-sonnet-5", Usage{Input: 1_000_000})
-	if !errors.Is(err, ErrNoRate) {
-		t.Errorf("Price() error = %v, want ErrNoRate (intro expirada → cost_usd NULL)", err)
+	got, err := defNow.Price("claude-sonnet-5", Usage{
+		Input: 1_000_000, Output: 100_000, Cached: 500_000, CacheWrite: 100_000,
+	})
+	if err != nil {
+		t.Fatalf("Price(claude-sonnet-5 post-intro) error = %v", err)
+	}
+	// 400k*2 + 500k*0.20 + 100k*2.50 + 100k*10 = 0.80 + 0.10 + 0.25 + 1.00 = 2.15
+	if math.Abs(got.USD-2.15) > 1e-9 || !got.CacheHit {
+		t.Errorf("Price(claude-sonnet-5 post-intro) = %+v, want {USD:2.15 CacheHit:true}", got)
 	}
 }
 

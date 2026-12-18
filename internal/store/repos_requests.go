@@ -24,9 +24,9 @@ func NewRequestRepo(db *sql.DB) *RequestRepo {
 // Errores: ErrInvalid (tokens/costo negativos), ErrNotFound (sesión
 // inexistente), ErrAlreadyClosed (sesión cerrada).
 func (r *RequestRepo) AddRequest(ctx context.Context, p AddRequestParams) (Request, error) {
-	if p.InputTokens < 0 || p.OutputTokens < 0 || p.CachedTokens < 0 {
-		return Request{}, fmt.Errorf("%w: tokens no pueden ser negativos (in=%d out=%d cached=%d)",
-			ErrInvalid, p.InputTokens, p.OutputTokens, p.CachedTokens)
+	if p.InputTokens < 0 || p.OutputTokens < 0 || p.CachedTokens < 0 || p.CacheWriteTokens < 0 {
+		return Request{}, fmt.Errorf("%w: tokens no pueden ser negativos (in=%d out=%d cached=%d write=%d)",
+			ErrInvalid, p.InputTokens, p.OutputTokens, p.CachedTokens, p.CacheWriteTokens)
 	}
 	if p.CostUSD != nil && *p.CostUSD < 0 {
 		return Request{}, fmt.Errorf("%w: cost_usd negativo: %v", ErrInvalid, *p.CostUSD)
@@ -57,10 +57,10 @@ func (r *RequestRepo) AddRequest(ctx context.Context, p AddRequestParams) (Reque
 	}
 	var req Request
 	err = r.db.QueryRowContext(ctx, `
-		INSERT INTO requests (session_id, ts, input_tokens, output_tokens, cached_tokens, cost_usd, cache_hit)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO requests (session_id, ts, input_tokens, output_tokens, cached_tokens, cache_write_tokens, cost_usd, cache_hit)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id`, p.SessionID, encodeTime(ts), p.InputTokens, p.OutputTokens,
-		p.CachedTokens, p.CostUSD, cacheHit,
+		p.CachedTokens, p.CacheWriteTokens, p.CostUSD, cacheHit,
 	).Scan(&req.ID)
 	if err != nil {
 		return Request{}, fmt.Errorf("store: insert request: %w", err)
@@ -70,6 +70,7 @@ func (r *RequestRepo) AddRequest(ctx context.Context, p AddRequestParams) (Reque
 	req.InputTokens = p.InputTokens
 	req.OutputTokens = p.OutputTokens
 	req.CachedTokens = p.CachedTokens
+	req.CacheWriteTokens = p.CacheWriteTokens
 	req.CostUSD = p.CostUSD
 	req.CacheHit = p.CacheHit
 	return req, nil

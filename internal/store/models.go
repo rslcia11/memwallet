@@ -33,14 +33,15 @@ type Session struct {
 // Request es un request de tokens registrado de una sesión (RF-1).
 // CostUSD nil = modelo sin tarifa en config (R4: no rompe el registro).
 type Request struct {
-	ID           int64
-	SessionID    int64
-	TS           time.Time
-	InputTokens  int64
-	OutputTokens int64
-	CachedTokens int64
-	CostUSD      *float64
-	CacheHit     bool
+	ID               int64
+	SessionID        int64
+	TS               time.Time
+	InputTokens      int64
+	OutputTokens     int64
+	CachedTokens     int64
+	CacheWriteTokens int64
+	CostUSD          *float64
+	CacheHit         bool
 }
 
 // Memory es una nota/memoria persistida. Content SIEMPRE llega redactado
@@ -134,13 +135,14 @@ type CreateSessionParams struct {
 // AddRequestParams es la entrada de RequestRepo.AddRequest (RF-1).
 // TS zero → time.Now(). CostUSD nil → cost_usd NULL (sin tarifa).
 type AddRequestParams struct {
-	SessionID    int64
-	TS           time.Time
-	InputTokens  int64
-	OutputTokens int64
-	CachedTokens int64
-	CostUSD      *float64
-	CacheHit     bool
+	SessionID        int64
+	TS               time.Time
+	InputTokens      int64
+	OutputTokens     int64
+	CachedTokens     int64
+	CacheWriteTokens int64
+	CostUSD          *float64
+	CacheHit         bool
 }
 
 // SaveMemoryParams es la entrada de MemoryRepo.SaveMemory. El content ya

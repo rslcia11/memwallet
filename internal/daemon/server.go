@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"time"
 
 	"memwallet/internal/memory"
 	"memwallet/internal/store"
@@ -83,6 +84,11 @@ func (s *Server) Register(pattern string, h http.Handler) {
 	s.mux.Handle(pattern, h)
 }
 
+// readHeaderTimeout acota la lectura de headers HTTP para prevenir fugas de
+// goroutines por slow-headers sin fijar ReadTimeout/WriteTimeout globales (que
+// cortarían scans largos de /v1/sync/* de hasta 10 min).
+const readHeaderTimeout = 10 * time.Second
+
 // Start aplica las migraciones (fail-fast: si la DB no migra, el daemon no
 // arranca) y bindea addr (por defecto DefaultAddr desde cmd/main.go; los
 // tests pasan "127.0.0.1:0" para un puerto efímero). El serve queda en
@@ -96,7 +102,7 @@ func (s *Server) Start(addr string) error {
 		return fmt.Errorf("daemon: bind %s: %w", addr, err)
 	}
 	s.ln = ln
-	s.http = &http.Server{Handler: s.mux}
+	s.http = &http.Server{Handler: s.mux, ReadHeaderTimeout: readHeaderTimeout}
 	go func() { _ = s.http.Serve(ln) }()
 	return nil
 }

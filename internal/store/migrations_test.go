@@ -53,7 +53,7 @@ func TestMigrateFromScratch(t *testing.T) {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	// Las versiones 0001-0003 quedaron registradas una sola vez.
+	// Las versiones 0001-0004 quedaron registradas una sola vez.
 	rows, err := s.db.Query(`SELECT version, name FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
@@ -66,6 +66,7 @@ func TestMigrateFromScratch(t *testing.T) {
 		{1, "0001_init"},
 		{2, "0002_memories_source_claude"},
 		{3, "0003_sessions_external_id"},
+		{4, "0004_requests_cache_write_tokens"},
 	}
 	var got int
 	for rows.Next() {
@@ -196,8 +197,8 @@ func TestMigrateIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations error = %v", err)
 	}
-	if n != 3 {
-		t.Errorf("schema_migrations tiene %d filas, want 3", n)
+	if n != 4 {
+		t.Errorf("schema_migrations tiene %d filas, want 4", n)
 	}
 }
 
@@ -349,6 +350,22 @@ func TestMigrateUpgradeKeepsData(t *testing.T) {
 		encodeTime(time.Now()), encodeTime(time.Now()),
 	); err != nil {
 		t.Errorf("INSERT sesiones NULL external_id error = %v, want OK (UNIQUE parcial)", err)
+	}
+
+	// Migración 0004: requests.cache_write_tokens existe con DEFAULT 0 y CHECK >= 0.
+	if _, err := s.db.Exec(
+		`INSERT INTO requests (session_id, ts, input_tokens, output_tokens, cached_tokens, cache_write_tokens)
+		 VALUES (1, ?, 100, 10, 50, 25)`,
+		encodeTime(time.Now()),
+	); err != nil {
+		t.Errorf("INSERT con cache_write_tokens error = %v, want OK", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO requests (session_id, ts, input_tokens, output_tokens, cache_write_tokens)
+		 VALUES (1, ?, 100, 10, -1)`,
+		encodeTime(time.Now()),
+	); err == nil {
+		t.Error("INSERT cache_write_tokens=-1 = nil error, want CHECK constraint failure")
 	}
 }
 

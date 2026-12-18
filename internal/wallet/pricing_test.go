@@ -309,10 +309,11 @@ func TestLoadDefaultPricing(t *testing.T) {
 		t.Error("PerMTok() = false, want true")
 	}
 
-	// 12 modelos oficiales del addendum Q2 + REQ-14.7, cada uno con
+	// 12 modelos únicos (13 entradas: claude-sonnet-5 tiene ventana intro +
+	// ventana regular no solapada desde 2026-08-31). Cada entrada tiene
 	// source_url y estimate: false (T-7).
-	if len(p.Models) != 12 {
-		t.Fatalf("Models = %d, want 12 (addendum Q2 + opus-4-8/sonnet-4-6)", len(p.Models))
+	if len(p.Models) != 13 {
+		t.Fatalf("Models = %d, want 13 (12 modelos + ventana vigente claude-sonnet-5)", len(p.Models))
 	}
 
 	byID := map[string]Model{}
@@ -336,6 +337,9 @@ func TestLoadDefaultPricing(t *testing.T) {
 			t.Errorf("modelo %q: source_url %q no es https oficial", m.ID, m.SourceURL)
 		}
 		byID[m.ID] = m
+	}
+	if len(byID) != 12 {
+		t.Errorf("modelos únicos = %d, want 12", len(byID))
 	}
 
 	wantIDs := []string{"kimi-k3", "kimi-k2.7-code", "kimi-k2.5", "claude-opus-5",
@@ -381,11 +385,28 @@ func TestLoadDefaultPricing(t *testing.T) {
 		t.Errorf("kimi-k3 CacheReadPerMtok = %v, want 0.30", k3.CacheReadPerMtok)
 	}
 
-	// claude-sonnet-5: intro pricing con date_expires 2026-08-31.
-	sonnet := byID["claude-sonnet-5"]
-	wantExpires := time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC)
-	if sonnet.DateExpires == nil || !sonnet.DateExpires.Equal(wantExpires) {
-		t.Errorf("claude-sonnet-5 DateExpires = %v, want %v", sonnet.DateExpires, wantExpires)
+	// claude-sonnet-5: ventana intro hasta 2026-08-31 + ventana regular
+	// vigente desde 2026-08-31 con cache_read/write completos.
+	sonnetWindows := p.ModelsFor("claude-sonnet-5")
+	if len(sonnetWindows) != 2 {
+		t.Fatalf("claude-sonnet-5 windows = %d, want 2", len(sonnetWindows))
+	}
+	wantBoundary := time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC)
+	if sonnetWindows[0].DateExpires == nil || !sonnetWindows[0].DateExpires.Equal(wantBoundary) {
+		t.Errorf("claude-sonnet-5[0].DateExpires = %v, want %v", sonnetWindows[0].DateExpires, wantBoundary)
+	}
+	reg := sonnetWindows[1]
+	if reg.DateEffective == nil || !reg.DateEffective.Equal(wantBoundary) || reg.DateExpires != nil {
+		t.Errorf("claude-sonnet-5[1] ventana = %v..%v, want %v..nil", reg.DateEffective, reg.DateExpires, wantBoundary)
+	}
+	if reg.CacheReadPerMtok == nil || *reg.CacheReadPerMtok != 0.20 {
+		t.Errorf("claude-sonnet-5[1].CacheReadPerMtok = %v, want 0.20", reg.CacheReadPerMtok)
+	}
+	if reg.CacheWritePerMtok == nil || *reg.CacheWritePerMtok != 2.50 {
+		t.Errorf("claude-sonnet-5[1].CacheWritePerMtok = %v, want 2.50", reg.CacheWritePerMtok)
+	}
+	if reg.CacheWrite1hPerMtok == nil || *reg.CacheWrite1hPerMtok != 4.00 {
+		t.Errorf("claude-sonnet-5[1].CacheWrite1hPerMtok = %v, want 4.00", reg.CacheWrite1hPerMtok)
 	}
 
 	// claude-opus-5: cache_write_1h opcional presente (write-1h $10).

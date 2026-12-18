@@ -75,12 +75,13 @@ type SessionResponse struct {
 
 // AddRequestRequest es el body de POST /v1/sessions/{id}/requests (RF-1).
 // Tokens NORMALIZADOS (Usage del wallet): input = total de entrada
-// (uncached + cached). La normalización provider-raw (PriceProvider) la
-// hace el shim antes de POSTear (contract B5); el daemon recibe el total.
+// (uncached + cached + cache_write). CacheWriteTokens es opcional (omitempty,
+// alineado con OTel GenAI gen_ai.usage.cache_creation.input_tokens y ADR-0015).
 type AddRequestRequest struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	CachedTokens int64 `json:"cached_tokens"`
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+	CachedTokens     int64 `json:"cached_tokens"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
 }
 
 // RequestResponse es la response 201 de POST /v1/sessions/{id}/requests.
@@ -289,12 +290,11 @@ const maxEnvelopeContent = 8000
 
 // envelopeFromMemory arma el envelope de reinyección desde la última nota
 // fact/session del proyecto (v0.1: 1 nota en dynamic, sin memorias
-// estables). El content llega ya redactado (se persiste redactado, RF-13).
+// estables). El content llega ya redactado (se persiste redactado, RF-13)
+// y se trunca por rune (no por byte) para no partir caracteres UTF-8.
 func envelopeFromMemory(m store.Memory) ContextEnvelope {
-	content := m.Content
-	if len(content) > maxEnvelopeContent {
-		content = content[:maxEnvelopeContent] + "\n…(truncado: presupuesto de inyección ≤10k chars, addendum Q1)"
-	}
+	content := truncateRunes(m.Content, maxEnvelopeContent,
+		"\n…(truncado: presupuesto de inyección ≤10k chars, addendum Q1)")
 	return ContextEnvelope{
 		Manifest: EnvelopeManifest{
 			Count: 1,
@@ -388,15 +388,16 @@ func (s *Server) handleAddRequest(w http.ResponseWriter, r *http.Request) {
 	// reportaba input como remanente NO cacheado (opencode ≥ AI SDK v6:
 	// inputTokens − cacheRead − cacheWrite). cached>input solo ocurre cuando
 	// input NO es total inclusive → se reconstruye el total antes de
-	// pricear y persistir. cached==0 o input>=cached no son detectables.
-	if req.CachedTokens > req.InputTokens {
+	// pricear y persistir (solo cuando no vienen cache_write_tokens explícitos).
+	if req.CacheWriteTokens == 0 && req.CachedTokens > req.InputTokens {
 		req.InputTokens += req.CachedTokens
 	}
 
 	usage := wallet.Usage{
-		Input:  int(req.InputTokens),
-		Output: int(req.OutputTokens),
-		Cached: int(req.CachedTokens),
+		Input:      int(req.InputTokens),
+		Output:     int(req.OutputTokens),
+		Cached:     int(req.CachedTokens),
+		CacheWrite: int(req.CacheWriteTokens),
 	}
 	cost, err := s.deps.Pricer.Price(sess.Model, usage)
 	var costUSD *float64
@@ -412,12 +413,13 @@ func (s *Server) handleAddRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	row, err := s.deps.Requests.AddRequest(r.Context(), store.AddRequestParams{
-		SessionID:    id,
-		InputTokens:  req.InputTokens,
-		OutputTokens: req.OutputTokens,
-		CachedTokens: req.CachedTokens,
-		CostUSD:      costUSD,
-		CacheHit:     req.CachedTokens > 0,
+		SessionID:        id,
+		InputTokens:      req.InputTokens,
+		OutputTokens:     req.OutputTokens,
+		CachedTokens:     req.CachedTokens,
+		CacheWriteTokens: req.CacheWriteTokens,
+		CostUSD:          costUSD,
+		CacheHit:         req.CachedTokens > 0,
 	})
 	if err != nil {
 		writeError(w, err)
