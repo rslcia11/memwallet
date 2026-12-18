@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Instalador Windows de memwallet con verificación SHA-256 obligatoria.
 .EXAMPLE

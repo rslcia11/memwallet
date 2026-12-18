@@ -1,5 +1,5 @@
 id: fase4-lanzamiento
-status: applied
+status: archived
 
 phases:
   exploration: done
@@ -8,5 +8,5 @@ phases:
   design:      done
   tasks:       done
   apply:       done
-  verify:      pending
-  archive:     pending
+  verify:      done
+  archive:     done

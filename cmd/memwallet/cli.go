@@ -1148,7 +1148,7 @@ func cmdBench(ctx context.Context, args []string, c *daemon.Client, stdout io.Wr
 	if *fromDB {
 		rep, err := bench.RunLive(ctx, c)
 		if err != nil {
-			return fmt.Errorf("bench: %w", err)
+			return err
 		}
 		if *asJSON {
 			enc := json.NewEncoder(stdout)
@@ -1161,7 +1161,7 @@ func cmdBench(ctx context.Context, args []string, c *daemon.Client, stdout io.Wr
 
 	rep, err := bench.RunSynthetic(ctx)
 	if err != nil {
-		return fmt.Errorf("bench: %w", err)
+		return err
 	}
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
