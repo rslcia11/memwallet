@@ -188,61 +188,9 @@ func writeTranscript(t *testing.T, projectsDir, proj, sessionID, cwd, ts string)
 	return path
 }
 
-// --- renderContextEnvelope (espejo del shim, Q3/ADR-0007) ------------------
-
-// TestRenderContextEnvelope verifica que el renderer Go produce el MISMO
-// formato que renderEnvelope del shim.mjs: un bloque markdown por item de
-// dynamic (header + content), join con \n\n, items con content vacío
-// salteados, timestamp RFC3339 cuando existe.
-func TestRenderContextEnvelope(t *testing.T) {
-	t.Run("un item: header + content", func(t *testing.T) {
-		env := daemon.ContextEnvelope{
-			Dynamic: []daemon.EnvelopeItem{{
-				ID:      42,
-				Content: "nota redactada",
-				// CreatedAt zero → sin timestamp en el header (mismo
-				// comportamiento que el shim con when == "").
-			}},
-		}
-		want := "## Memwallet — contexto de la sesión anterior (memoria #42)\n\nnota redactada"
-		if got := renderContextEnvelope(env); got != want {
-			t.Errorf("render =\n%s\nwant\n%s", got, want)
-		}
-	})
-
-	t.Run("varios items separados por blank line", func(t *testing.T) {
-		env := daemon.ContextEnvelope{
-			Dynamic: []daemon.EnvelopeItem{
-				{ID: 1, Content: "uno"},
-				{ID: 2, Content: "dos"},
-			},
-		}
-		want := "## Memwallet — contexto de la sesión anterior (memoria #1)\n\nuno\n\n" +
-			"## Memwallet — contexto de la sesión anterior (memoria #2)\n\ndos"
-		if got := renderContextEnvelope(env); got != want {
-			t.Errorf("render =\n%s\nwant\n%s", got, want)
-		}
-	})
-
-	t.Run("items con content vacío se saltean", func(t *testing.T) {
-		env := daemon.ContextEnvelope{
-			Dynamic: []daemon.EnvelopeItem{
-				{ID: 1, Content: ""},
-				{ID: 2, Content: "x"},
-			},
-		}
-		want := "## Memwallet — contexto de la sesión anterior (memoria #2)\n\nx"
-		if got := renderContextEnvelope(env); got != want {
-			t.Errorf("render =\n%s\nwant\n%s", got, want)
-		}
-	})
-
-	t.Run("envelope vacío → cadena vacía", func(t *testing.T) {
-		if got := renderContextEnvelope(daemon.ContextEnvelope{}); got != "" {
-			t.Errorf("render = %q, want cadena vacía", got)
-		}
-	})
-}
+// renderContextEnvelope se movió a internal/daemon/render.go (exportada
+// como daemon.RenderContextEnvelope) junto con su test — ADR-0017,
+// internal/mcpserver también la necesita y no hay que duplicarla.
 
 // --- run() despacho --------------------------------------------------------
 
@@ -949,4 +897,25 @@ func TestParseDaemonFlags(t *testing.T) {
 			t.Errorf("scanInterval = %v, want 5m", f.scanInterval)
 		}
 	})
+}
+
+// TestMCPServeDaemonArgsExcluyeScanOpencode verifica que mcpServeDaemonArgs
+// mantiene --scan-opencode OFF mientras el shim siga activo (ADR-0016).
+func TestMCPServeDaemonArgsExcluyeScanOpencode(t *testing.T) {
+	has := func(flag string) bool {
+		for _, a := range mcpServeDaemonArgs {
+			if a == flag {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"daemon", "--hooks-claude", "--scan-claude"} {
+		if !has(want) {
+			t.Errorf("mcpServeDaemonArgs = %v, falta %q", mcpServeDaemonArgs, want)
+		}
+	}
+	if has("--scan-opencode") {
+		t.Errorf("mcpServeDaemonArgs = %v incluye --scan-opencode (riesgo de doble conteo ADR-0016)", mcpServeDaemonArgs)
+	}
 }

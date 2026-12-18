@@ -8,7 +8,8 @@
 // /v1 — SOLO habla con el daemon vía daemon.Client, NUNCA SQL directo.
 // Las rutas de datos (DB, pricing, logs) las resuelve internal/paths
 // (ADR-0012). `context preview` es el espejo EXACTO de lo que inyecta el
-// shim (renderContextEnvelope == renderEnvelope del shim.mjs, Q3/ADR-0007).
+// shim (daemon.RenderContextEnvelope == renderEnvelope del shim.mjs,
+// Q3/ADR-0007; movida a internal/daemon en ADR-0017).
 package main
 
 import (
@@ -21,13 +22,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"memwallet/internal/claude"
 	"memwallet/internal/daemon"
 	"memwallet/internal/hooks"
+	"memwallet/internal/mcpserver"
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/paths"
@@ -67,6 +70,10 @@ Uso:
   memwallet daemon [--hooks-claude] [--scan-claude] [--scan-claude-interval <dur>]
                    [--scan-opencode] [--scan-opencode-interval <dur>]
                                                arranca el daemon HTTP loopback /v1
+  memwallet mcp-serve                          servidor MCP stdio (ADR-0017): levanta el daemon
+                                               si hace falta y expone remember/context/
+                                               memory_list/stats como tools. Registrar con
+                                               claude mcp add memwallet -- memwallet mcp-serve
   memwallet health                             estado del daemon (status/version/db)
   memwallet stats [--project <id>] [--from RFC3339] [--to RFC3339]
                                                costo por sesión/proyecto + % cache (RF-11)
@@ -125,6 +132,8 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 	switch args[0] {
 	case "daemon":
 		return runDaemon(args[1:], stderr)
+	case "mcp-serve":
+		return runMCPServe(stderr, newClient)
 	case "health":
 		err = cmdHealth(ctx, newClient(), stdout)
 	case "stats":
@@ -269,6 +278,53 @@ func runDaemon(args []string, stderr io.Writer) int {
 		return exitError
 	}
 	fmt.Fprintln(stderr, "memwallet: daemon detenido")
+	return exitOK
+}
+
+// --- mcp-serve (ADR-0017) ---------------------------------------------------
+
+// mcpServeDaemonArgs son los flags con los que runMCPServe lanza el daemon
+// si no está corriendo: hooks de Claude Code + scan periódico de Claude.
+// --scan-opencode queda OFF a propósito (ADR-0016): mientras shim.mjs siga
+// posteando sesiones con external_id NULL, prender el scanner periódico
+// causaría doble conteo hasta completar el cutover validado del shim.
+var mcpServeDaemonArgs = []string{"daemon", "--hooks-claude", "--scan-claude"}
+
+// runMCPServe implementa `memwallet mcp-serve` (ADR-0017): expone memwallet
+// como servidor MCP stdio. Claude Code lo lanza automáticamente cada sesión
+// (contrato del protocolo, la garantía que un daemon HTTP plano nunca tuvo).
+// newClient es el MISMO factory inyectable que usa el resto de los
+// subcomandos (run(), seam de tests contra un daemon efímero) — mcp-serve
+// no es una excepción a ese patrón.
+//
+// El DaemonSupervisor se pasa a mcpserver.Build para que cada tool call lo
+// consulte (hallazgo de /code-review: llamar EnsureRunning una sola vez acá,
+// antes del handshake, significaba que un daemon que muere a mitad de
+// sesión nunca se vuelve a detectar ni relevantar). Eso también resuelve el
+// hallazgo de eficiencia de /simplify (no bloquear el handshake MCP
+// esperando al daemon) sin un goroutine fire-and-forget: el primer tool
+// call, no el arranque del transporte, es quien paga el costo de levantar
+// el daemon si hace falta.
+func runMCPServe(stderr io.Writer, newClient func() *daemon.Client) int {
+	binPath, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(stderr, "memwallet: mcp-serve: no se pudo resolver el propio binario: %v\n", err)
+		return exitError
+	}
+	client := newClient()
+	supervisor := &mcpserver.DaemonSupervisor{
+		Client: client,
+		Spawn:  mcpserver.SpawnDaemon(binPath, mcpServeDaemonArgs),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	server := mcpserver.Build(client, supervisor)
+	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil {
+		fmt.Fprintf(stderr, "memwallet: mcp-serve: %v\n", err)
+		return exitError
+	}
 	return exitOK
 }
 
@@ -461,23 +517,9 @@ func cmdStats(ctx context.Context, args []string, c *daemon.Client, stdout io.Wr
 	if *projectID > 0 {
 		q.ProjectID = projectID
 	}
-	var from, to *time.Time
-	if *fromRaw != "" {
-		t, err := time.Parse(time.RFC3339, *fromRaw)
-		if err != nil {
-			return fmt.Errorf("stats: from inválido (RFC3339): %w", err)
-		}
-		from = &t
-	}
-	if *toRaw != "" {
-		t, err := time.Parse(time.RFC3339, *toRaw)
-		if err != nil {
-			return fmt.Errorf("stats: to inválido (RFC3339): %w", err)
-		}
-		to = &t
-	}
-	if from != nil && to != nil && from.After(*to) {
-		return errors.New("stats: from no puede ser posterior a to")
+	from, to, err := daemon.ParseStatsRange(*fromRaw, *toRaw)
+	if err != nil {
+		return fmt.Errorf("stats: %w", err)
 	}
 	q.From, q.To = from, to
 
@@ -485,26 +527,7 @@ func cmdStats(ctx context.Context, args []string, c *daemon.Client, stdout io.Wr
 	if err != nil {
 		return fmt.Errorf("stats: %w", err)
 	}
-
-	fmt.Fprintf(stdout, "requests:      %d\n", st.Totals.Requests)
-	fmt.Fprintf(stdout, "input_tokens:  %d\n", st.Totals.InputTokens)
-	fmt.Fprintf(stdout, "output_tokens: %d\n", st.Totals.OutputTokens)
-	fmt.Fprintf(stdout, "cached_tokens: %d\n", st.Totals.CachedTokens)
-	fmt.Fprintf(stdout, "cost_usd:      %.6f\n", st.Totals.CostUSD)
-	fmt.Fprintf(stdout, "cache_hit_rate: %.1f%%\n", st.CacheHitRate*100)
-
-	if len(st.BySession) > 0 {
-		fmt.Fprintln(stdout, "\npor sesión:")
-		for _, s := range st.BySession {
-			fmt.Fprintf(stdout, "  #%d %s: $%.6f (%d requests)\n", s.SessionID, s.Model, s.CostUSD, s.Requests)
-		}
-	}
-	if len(st.ByProject) > 0 {
-		fmt.Fprintln(stdout, "\npor proyecto:")
-		for _, p := range st.ByProject {
-			fmt.Fprintf(stdout, "  %s: $%.6f\n", p.Name, p.CostUSD)
-		}
-	}
+	fmt.Fprint(stdout, daemon.RenderStats(st))
 	return nil
 }
 
@@ -553,7 +576,7 @@ func cmdContext(ctx context.Context, args []string, c *daemon.Client, stdout io.
 
 	// El preview imprime el MISMO texto que inyectaría el shim: resuelve el
 	// root_path del proyecto (endpoint /v1/projects/{id}, adición T-22) y
-	// renderiza el envelope con renderContextEnvelope (espejo del shim, Q3).
+	// renderiza el envelope con daemon.RenderContextEnvelope (espejo del shim, Q3).
 	project, err := c.ProjectByID(ctx, *projectID)
 	if err != nil {
 		return fmt.Errorf("context preview: %w", err)
@@ -567,28 +590,8 @@ func cmdContext(ctx context.Context, args []string, c *daemon.Client, stdout io.
 		}
 		return fmt.Errorf("context preview: %w", err)
 	}
-	fmt.Fprint(stdout, renderContextEnvelope(env))
+	fmt.Fprint(stdout, daemon.RenderContextEnvelope(env))
 	return nil
-}
-
-// renderContextEnvelope es el ESPEJO Go de renderEnvelope del shim.mjs
-// (Q3/ADR-0007): produce el texto EXACTO que el shim inyecta en la sesión
-// de opencode. Cualquier cambio acá debe reflejarse en shim.mjs (los tests
-// estructurales detectan deriva).
-func renderContextEnvelope(env daemon.ContextEnvelope) string {
-	var blocks []string
-	for _, item := range env.Dynamic {
-		if item.Content == "" {
-			continue
-		}
-		header := fmt.Sprintf("## Memwallet — contexto de la sesión anterior (memoria #%d", item.ID)
-		if !item.CreatedAt.IsZero() {
-			header += ", " + item.CreatedAt.Format(time.RFC3339)
-		}
-		header += ")\n\n" + item.Content
-		blocks = append(blocks, header)
-	}
-	return strings.Join(blocks, "\n\n")
 }
 
 // --- memory list -----------------------------------------------------------
@@ -620,16 +623,7 @@ func cmdMemory(ctx context.Context, args []string, c *daemon.Client, stdout io.W
 	if err != nil {
 		return fmt.Errorf("memory list: %w", err)
 	}
-
-	fmt.Fprintf(stdout, "%d memoria(s)\n", list.Total)
-	for _, m := range list.Memories {
-		content := m.Content
-		if len(content) > 120 {
-			content = content[:120] + "…"
-		}
-		fmt.Fprintf(stdout, "#%d %s/%s (%s) %s\n  %s\n", m.ID, m.Type, m.Scope, m.Source,
-			m.CreatedAt.Format(time.RFC3339), content)
-	}
+	fmt.Fprint(stdout, daemon.RenderMemoryList(list, 120))
 	return nil
 }
 
