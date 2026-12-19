@@ -17,7 +17,8 @@ import (
 type Target string
 
 const (
-	// TargetAntigravity registra memwallet en ~/.gemini/antigravity/mcp_config.json.
+	// TargetAntigravity registra memwallet en ~/.gemini/config/mcp_config.json
+	// (con fallback al legado ~/.gemini/antigravity/mcp_config.json).
 	TargetAntigravity Target = "antigravity"
 	// TargetCodex registra memwallet en ~/.codex/config.toml.
 	TargetCodex Target = "codex"
@@ -121,7 +122,19 @@ func normalizeOptions(opts Options) (Options, error) {
 func ConfigPath(target Target, goos string, getenv func(string) string, homeDir string) string {
 	switch target {
 	case TargetAntigravity:
-		return filepath.Join(homeDir, ".gemini", "antigravity", "mcp_config.json")
+		modernDir := filepath.Join(homeDir, ".gemini", "config")
+		modern := filepath.Join(modernDir, "mcp_config.json")
+		if _, err := os.Stat(modern); err == nil {
+			return modern
+		}
+		if _, err := os.Stat(modernDir); err == nil {
+			return modern
+		}
+		legacy := filepath.Join(homeDir, ".gemini", "antigravity", "mcp_config.json")
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy
+		}
+		return modern
 	case TargetCodex:
 		if codexHome := strings.TrimSpace(getenv("CODEX_HOME")); codexHome != "" {
 			return filepath.Join(codexHome, "config.toml")

@@ -522,7 +522,7 @@ func TestCmdConnectUniversalDryRunAndPrint(t *testing.T) {
 	if code != exitOK || !strings.Contains(stdout, "[dry-run] antigravity") || !strings.Contains(stdout, `"mcp-serve"`) {
 		t.Fatalf("connect antigravity --dry-run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if _, err := os.Stat(filepath.Join(fakeHome, ".gemini", "antigravity", "mcp_config.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(fakeHome, ".gemini", "config", "mcp_config.json")); !os.IsNotExist(err) {
 		t.Fatalf("dry-run no debía crear mcp_config.json")
 	}
 

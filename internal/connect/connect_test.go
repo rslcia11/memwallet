@@ -111,3 +111,34 @@ func TestConnectOpenCodeAndCodexTOML(t *testing.T) {
 		t.Fatalf("snippet genérico incompleto:\n%s", snippet)
 	}
 }
+
+func TestConfigPathAntigravityModernVsLegacy(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(string) string { return "" }
+
+	// Sin ninguno → ruta moderna ~/.gemini/config/mcp_config.json.
+	modern := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	if got := ConfigPath(TargetAntigravity, "windows", getenv, home); got != modern {
+		t.Fatalf("sin dirs: got %q, want %q", got, modern)
+	}
+
+	// Solo archivo legado → fallback a ~/.gemini/antigravity/mcp_config.json.
+	legacy := filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatalf("MkdirAll legacy: %v", err)
+	}
+	if err := os.WriteFile(legacy, []byte(`{"mcpServers":{}}`), 0o644); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	if got := ConfigPath(TargetAntigravity, "windows", getenv, home); got != legacy {
+		t.Fatalf("solo legado: got %q, want %q", got, legacy)
+	}
+
+	// Cuando existe ~/.gemini/config/ → prevalece la ruta moderna.
+	if err := os.MkdirAll(filepath.Dir(modern), 0o755); err != nil {
+		t.Fatalf("MkdirAll modern: %v", err)
+	}
+	if got := ConfigPath(TargetAntigravity, "windows", getenv, home); got != modern {
+		t.Fatalf("modern dir presente: got %q, want %q", got, modern)
+	}
+}
