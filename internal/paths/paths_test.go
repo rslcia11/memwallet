@@ -401,3 +401,25 @@ func TestCodexSessionsPathFor(t *testing.T) {
 		t.Fatalf("default fallo: (%q, %v)", p3, err)
 	}
 }
+
+func TestBaseName(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "windows sin slash final", raw: `C:\proj\mi-app`, want: "mi-app"},
+		{name: "windows con slash final", raw: `C:\proj\mi-app\`, want: "mi-app"},
+		{name: "posix sin slash final", raw: "/home/user/mi-app", want: "mi-app"},
+		{name: "posix con slash final", raw: "/home/user/mi-app/", want: "mi-app"},
+		{name: "raiz posix", raw: "/", want: "/"},
+		{name: "vacio", raw: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BaseName(tt.raw); got != tt.want {
+				t.Errorf("BaseName(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+}

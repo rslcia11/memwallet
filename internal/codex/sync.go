@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"memwallet/internal/paths"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -124,7 +125,7 @@ func (s *Syncer) SyncFile(ctx context.Context, path string) (bool, error) {
 	startedAt := ro.Turns[0].Timestamp
 
 	sess, err := s.sessions.CreateSession(ctx, store.CreateSessionParams{
-		ProjectName: filepath.Base(ro.Cwd),
+		ProjectName: paths.BaseName(ro.Cwd),
 		RootPath:    ro.Cwd,
 		Agent:       agentName,
 		Model:       model,

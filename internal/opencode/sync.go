@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"path/filepath"
 
+	"memwallet/internal/paths"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -118,7 +118,7 @@ func (s *Syncer) SyncSession(ctx context.Context, db *DB, sessionID, directory s
 
 	extID := sessionID
 	sess, err := s.sessions.CreateSession(ctx, store.CreateSessionParams{
-		ProjectName: filepath.Base(directory),
+		ProjectName: paths.BaseName(directory),
 		RootPath:    directory,
 		Agent:       sessionExternalIDAgent,
 		Model:       dominantModel(billable),

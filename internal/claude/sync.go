@@ -14,9 +14,9 @@ import (
 	"log"
 	"math"
 	"os"
-	"path/filepath"
 	"time"
 
+	"memwallet/internal/paths"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -160,7 +160,7 @@ func (s *Syncer) SyncSession(ctx context.Context, p SyncParams) error {
 
 	extID := p.SessionID
 	sess, err := s.sessions.CreateSession(syncCtx, store.CreateSessionParams{
-		ProjectName: filepath.Base(p.Cwd),
+		ProjectName: paths.BaseName(p.Cwd),
 		RootPath:    p.Cwd,
 		Agent:       sessionExternalIDAgent,
 		Model:       model,
@@ -195,7 +195,7 @@ func (s *Syncer) SyncSession(ctx context.Context, p SyncParams) error {
 	s.runOnSynced(syncCtx, p.SessionID, SyncedSessionInfo{
 		SessionID:      sess.ID,
 		ProjectID:      sess.ProjectID,
-		ProjectName:    filepath.Base(p.Cwd),
+		ProjectName:    paths.BaseName(p.Cwd),
 		Cwd:            p.Cwd,
 		TranscriptPath: p.TranscriptPath,
 	})

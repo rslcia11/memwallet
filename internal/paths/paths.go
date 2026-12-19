@@ -7,8 +7,10 @@ package paths
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // dataDirName es el nombre del directorio de datos bajo el home del usuario.
@@ -197,4 +199,20 @@ func PricingPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "pricing.yaml"), nil
+}
+
+// BaseName devuelve el último segmento de una ruta Windows o POSIX de forma
+// consistente en cualquier SO (evita que filepath.Base en Linux/WSL trate
+// '\' como carácter literal al importar sesiones creadas en Windows).
+func BaseName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return "/"
+	}
+	return path.Base(s)
 }
