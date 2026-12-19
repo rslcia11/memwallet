@@ -20,7 +20,7 @@ memwallet daemon
 # 3. Conectar tus agentes (no destructivo, crea backup .bak)
 memwallet connect all --dry-run  # previsualizar clientes detectados
 memwallet connect all            # conectar Antigravity, Codex, Cursor, Windsurf, Claude, OpenCode
-memwallet connect opencode       # instala shim plugin de OpenCode (+ --mcp para registrar MCP)
+memwallet connect opencode       # instala shim plugin + registra MCP en OpenCode
 memwallet hooks install          # instala hook SessionEnd de Claude Code
 memwallet connect print          # snippet JSON/TOML para Zed, Cline u otro cliente MCP
 

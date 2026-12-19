@@ -31,7 +31,7 @@ Para operar como memoria persistente y wallet universal en cualquier IDE/agente 
 2. **Conector Universal Multi-IA (`internal/connect` + `internal/doctor`)**
    - Soportar 6 clientes nativos: `antigravity`, `codex`, `cursor`, `windsurf`, `claude`, `opencode`, más `all` (solo clientes detectados) y `print` (snippets JSON/TOML genéricos).
    - Merge JSON no destructivo (`mcpServers`, o `mcp` con `type: "local"` en OpenCode) y upsert TOML puro Go (`[mcp_servers.memwallet]` para Codex CLI), con backup `.bak`, escritura atómica, idempotencia y `--dry-run`.
-   - Mantener `memwallet connect opencode` instalando `memwallet-shim.js` por compatibilidad (flag `--mcp` agrega además la entrada MCP en `opencode.json`).
+   - `memwallet connect opencode` instala `memwallet-shim.js` y registra `mcp.memwallet` en `opencode.json` (con `--dry-run` no escribe ninguno).
    - Agregar check opcional `mcp_clients` en `doctor` reportando clientes detectados vs conectados.
 
 3. **Backfill Codex CLI (`internal/paths`, `internal/codex`, `internal/daemon`)**

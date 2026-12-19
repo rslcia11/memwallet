@@ -106,10 +106,10 @@ Uso:
   memwallet sprint status                      estado + burndown del sprint activo (REQ-S3)
   memwallet sprint close [--id <id>]           cierra sprint con retrospectiva automática (REQ-M2)
   memwallet sprint report [--id <id>]          reporte burndown y ahorro de caché (REQ-S3)
-  memwallet connect <cliente|all|print> [--dry-run] [--command <bin>] [--mcp]
+  memwallet connect <cliente|all|print> [--dry-run] [--command <bin>]
                                                conecta MCP v2 en antigravity|codex|cursor|
                                                windsurf|claude|opencode (sin destruir otros MCPs).
-                                               'connect opencode' instala además el shim (RF-9)
+                                               'connect opencode' instala el shim (RF-9) y registra MCP
   memwallet hooks install|uninstall            instala/revierte el hook SessionEnd de Claude Code (RF-14)
   memwallet sync claude [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
                                                escanea ~/.claude/projects/*/ y sincroniza transcripts (REQ-A)
@@ -989,19 +989,18 @@ func parseSprintIDOrActive(ctx context.Context, args []string, cmdName string, c
 // registrando MCP v2 de forma no destructiva e idempotente en los 6 clientes.
 func cmdConnect(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("connect: uso: memwallet connect <antigravity|codex|cursor|windsurf|claude|opencode|all|print> [--dry-run] [--command <bin>] [--mcp]")
+		return errors.New("connect: uso: memwallet connect <antigravity|codex|cursor|windsurf|claude|opencode|all|print> [--dry-run] [--command <bin>]")
 	}
 	targetRaw := args[0]
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dryRun := fs.Bool("dry-run", false, "mostrar el cambio sin escribir en disco")
 	command := fs.String("command", "memwallet", "binario a registrar en command del cliente MCP")
-	withMCP := fs.Bool("mcp", false, "en connect opencode, registrar también el bloque MCP en opencode.json")
 	if err := fs.Parse(args[1:]); err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
 	if fs.NArg() != 0 {
-		return errors.New("connect: uso: memwallet connect <antigravity|codex|cursor|windsurf|claude|opencode|all|print> [--dry-run] [--command <bin>] [--mcp]")
+		return errors.New("connect: uso: memwallet connect <antigravity|codex|cursor|windsurf|claude|opencode|all|print> [--dry-run] [--command <bin>]")
 	}
 
 	if targetRaw == "print" {
@@ -1053,9 +1052,6 @@ func cmdConnect(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "shim %s en %s\n", verb, res.PluginPath)
 		fmt.Fprintln(stdout, "\nActivación: reiniciá opencode para que cargue el plugin.")
 		fmt.Fprintln(stdout, "Kill switch: MEMWALLET_DISABLED=1 apaga el shim sin desinstalarlo (RF-9).")
-		if !*withMCP {
-			return nil
-		}
 		fmt.Fprintln(stdout)
 	}
 

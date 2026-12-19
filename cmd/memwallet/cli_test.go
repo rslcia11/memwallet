@@ -453,9 +453,15 @@ func TestCmdMemoryListFiltros(t *testing.T) {
 // --- connect opencode (T-21, RF-9) -----------------------------------------
 
 func TestCmdConnectOpenCode(t *testing.T) {
+	// Aislar home/XDG para no tocar el opencode.json real del usuario.
+	fakeHome := t.TempDir()
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(fakeHome, ".config"))
+
 	// Override del directorio de plugins (tests): subdirectorio INEXISTENTE
 	// para cubrir la creación (CreatedDir=true → "shim instalado").
-	dir := filepath.Join(t.TempDir(), "config", "opencode", "plugins")
+	dir := filepath.Join(fakeHome, ".config", "opencode", "plugins")
 	t.Setenv(opencode.EnvPluginsDir, dir)
 
 	var stdout, stderr bytes.Buffer
@@ -477,6 +483,15 @@ func TestCmdConnectOpenCode(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "memwallet shim") {
 		t.Errorf("plugin instalado no contiene el shim (deriva de embed)")
+	}
+	// REQ-C2: además del shim, registra mcp.memwallet en opencode.json.
+	ocCfg := filepath.Join(fakeHome, ".config", "opencode", "opencode.json")
+	cfgRaw, err := os.ReadFile(ocCfg)
+	if err != nil {
+		t.Fatalf("leer opencode.json: %v", err)
+	}
+	if !strings.Contains(string(cfgRaw), `"mcp"`) || !strings.Contains(string(cfgRaw), `"memwallet"`) {
+		t.Errorf("opencode.json sin entrada mcp.memwallet:\n%s", cfgRaw)
 	}
 }
 
