@@ -16,6 +16,7 @@ import (
 	"memwallet/internal/memory"
 	"memwallet/internal/opencode"
 	"memwallet/internal/redact"
+	"memwallet/internal/sprint"
 	"memwallet/internal/store"
 	"memwallet/internal/wallet"
 )
@@ -58,6 +59,12 @@ func setupDaemon(t *testing.T) *daemon.Client {
 	}
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	sprintSvc := sprint.New(sprint.Deps{
+		Sprints:  store.NewSprintRepo(st.DB()),
+		Memories: store.NewMemoryRepo(st.DB()),
+		Projects: store.NewProjectRepo(st.DB()),
+		Pricing:  pricing,
+	})
 
 	srv := daemon.New(daemon.Deps{
 		Store:           st,
@@ -69,6 +76,7 @@ func setupDaemon(t *testing.T) *daemon.Client {
 		Memory:          memSvc,
 		Scanner:         stubClaudeScanner{},
 		OpencodeScanner: stubOpencodeScanner{},
+		Sprints:         sprintSvc,
 	})
 	if err := srv.Start("127.0.0.1:0"); err != nil {
 		t.Fatalf("Start() error = %v", err)
@@ -327,5 +335,115 @@ func TestToolConSupervisorSanoLlegaAlClient(t *testing.T) {
 	res, _, err := tools.Stats(context.Background(), nil, mcpserver.StatsArgs{})
 	if err != nil || res.IsError {
 		t.Fatalf("Stats() error = %v, IsError = %v (%s)", err, res.IsError, textOf(res))
+	}
+}
+
+func TestMCPv2InstructionsAnnotationsAndConsolidatedTools(t *testing.T) {
+	ctx := context.Background()
+	daemonClient := setupDaemon(t)
+	server := mcpserver.Build(daemonClient, nil)
+
+	t1, t2 := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, t1, nil); err != nil {
+		t.Fatalf("server.Connect: %v", err)
+	}
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := mcpClient.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	initRes := session.InitializeResult()
+	if initRes == nil || strings.TrimSpace(initRes.Instructions) == "" {
+		t.Fatalf("esperaba ServerOptions.Instructions no vacío: %+v", initRes)
+	}
+
+	listed, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	wantTools := map[string]bool{
+		"context":       true,
+		"remember":      false,
+		"memory_search": true,
+		"memory_list":   true,
+		"memory_evolve": false,
+		"sprint":        false,
+		"stats":         true,
+	}
+	if len(listed.Tools) != len(wantTools) {
+		t.Fatalf("len(Tools) = %d, want %d", len(listed.Tools), len(wantTools))
+	}
+	for _, tool := range listed.Tools {
+		wantRO, ok := wantTools[tool.Name]
+		if !ok {
+			t.Errorf("tool inesperado: %q", tool.Name)
+			continue
+		}
+		if tool.Annotations == nil {
+			t.Errorf("tool %q sin Annotations", tool.Name)
+			continue
+		}
+		if tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint {
+			t.Errorf("tool %q debía tener OpenWorldHint=false", tool.Name)
+		}
+		if tool.Annotations.ReadOnlyHint != wantRO {
+			t.Errorf("tool %q ReadOnlyHint=%v, want %v", tool.Name, tool.Annotations.ReadOnlyHint, wantRO)
+		}
+	}
+
+	// Ejercitar remember con type/scope/tags, memory_evolve, sprint y stats(daily).
+	root := filepath.Join(t.TempDir(), "proj-mcp")
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		res, cErr := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if cErr != nil || res.IsError {
+			t.Fatalf("CallTool(%s) err=%v isErr=%v text=%s", name, cErr, res.IsError, textOf(res))
+		}
+		return textOf(res)
+	}
+
+	r1 := call("remember", map[string]any{
+		"root_path": root, "content": "usar postgres inicial", "type": "decision", "scope": "project", "tags": []string{"db"},
+	})
+	if !strings.Contains(r1, "memoria #1") {
+		t.Fatalf("remember 1 inesperado: %s", r1)
+	}
+	call("remember", map[string]any{
+		"root_path": root, "content": "usar sqlite modernc sin cgo", "type": "decision", "scope": "project", "tags": []string{"db"},
+	})
+
+	evSup := call("memory_evolve", map[string]any{
+		"action": "supersede", "memory_id": 1, "superseded_by_id": 2, "reason": "local-first",
+	})
+	if !strings.Contains(evSup, "reemplazada por #2") {
+		t.Fatalf("memory_evolve supersede inesperado: %s", evSup)
+	}
+	evHist := call("memory_evolve", map[string]any{"action": "history", "memory_id": 1})
+	if !strings.Contains(evHist, "invalidada_por=#2") {
+		t.Fatalf("memory_evolve history inesperado: %s", evHist)
+	}
+
+	spStart := call("sprint", map[string]any{"action": "start", "root_path": root, "goal": "MCP v2 universal"})
+	if !strings.Contains(spStart, "sprint #1 iniciado") {
+		t.Fatalf("sprint start inesperado: %s", spStart)
+	}
+	spStatus := call("sprint", map[string]any{"action": "status", "root_path": root})
+	if !strings.Contains(spStatus, "MCP v2 universal") {
+		t.Fatalf("sprint status inesperado: %s", spStatus)
+	}
+	spReport := call("sprint", map[string]any{"action": "report", "sprint_id": 1})
+	if !strings.Contains(spReport, "cache_hit_rate:") {
+		t.Fatalf("sprint report inesperado: %s", spReport)
+	}
+	spClose := call("sprint", map[string]any{"action": "close", "sprint_id": 1})
+	if !strings.Contains(spClose, "cerrado") {
+		t.Fatalf("sprint close inesperado: %s", spClose)
+	}
+
+	stDaily := call("stats", map[string]any{"mode": "daily", "days": 7})
+	if !strings.Contains(stDaily, "sin actividad") && !strings.Contains(stDaily, "FECHA") {
+		t.Fatalf("stats(daily) inesperado: %s", stDaily)
 	}
 }

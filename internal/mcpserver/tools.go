@@ -73,9 +73,12 @@ func errResult(format string, args ...any) *mcp.CallToolResult {
 // sesiones/proyectos de Claude Code — el cwd del proceso no identifica de
 // forma confiable "el proyecto actual" del agente. El agente sí lo sabe.
 type RememberArgs struct {
-	RootPath    string `json:"root_path" jsonschema:"ruta absoluta del proyecto actual"`
-	ProjectName string `json:"project_name,omitempty" jsonschema:"nombre del proyecto (default: nombre de la carpeta de root_path)"`
-	Content     string `json:"content" jsonschema:"la nota a recordar"`
+	RootPath    string   `json:"root_path" jsonschema:"ruta absoluta del proyecto actual"`
+	ProjectName string   `json:"project_name,omitempty" jsonschema:"nombre del proyecto (default: nombre de la carpeta de root_path)"`
+	Content     string   `json:"content" jsonschema:"la nota a recordar"`
+	Type        string   `json:"type,omitempty" jsonschema:"fact|pattern|lesson|decision (default: fact)"`
+	Scope       string   `json:"scope,omitempty" jsonschema:"project|sprint|session (default: session)"`
+	Tags        []string `json:"tags,omitempty" jsonschema:"etiquetas cortas opcionales"`
 }
 
 func (t *Tools) Remember(ctx context.Context, _ *mcp.CallToolRequest, args RememberArgs) (*mcp.CallToolResult, any, error) {
@@ -98,6 +101,9 @@ func (t *Tools) Remember(ctx context.Context, _ *mcp.CallToolRequest, args Remem
 		ProjectName: projectName,
 		RootPath:    rootPath,
 		Content:     content,
+		Type:        strings.TrimSpace(args.Type),
+		Scope:       strings.TrimSpace(args.Scope),
+		Tags:        args.Tags,
 	})
 	if err != nil {
 		return errResult("remember: %v", err), nil, nil
@@ -209,32 +215,162 @@ func (t *Tools) MemorySearch(ctx context.Context, _ *mcp.CallToolRequest, args M
 	return textResult(daemon.RenderSearchResults(found, 200)), nil, nil
 }
 
+// --- memory_evolve ----------------------------------------------------------
+
+// MemoryEvolveArgs consolida operaciones de linaje (history/supersede) en un solo tool.
+type MemoryEvolveArgs struct {
+	Action         string `json:"action" jsonschema:"history|supersede"`
+	MemoryID       int64  `json:"memory_id" jsonschema:"id de la memoria objetivo"`
+	SupersededByID int64  `json:"superseded_by_id,omitempty" jsonschema:"id de la memoria nueva cuando action='supersede'"`
+	Reason         string `json:"reason,omitempty" jsonschema:"motivo opcional del reemplazo"`
+}
+
+// MemoryEvolve consulta el historial evolutivo o marca una memoria como superada sin borrarla.
+func (t *Tools) MemoryEvolve(ctx context.Context, _ *mcp.CallToolRequest, args MemoryEvolveArgs) (*mcp.CallToolResult, any, error) {
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if args.MemoryID <= 0 {
+		return errResult("memory_evolve: memory_id > 0 es requerido"), nil, nil
+	}
+	if res := t.ensureDaemon(ctx); res != nil {
+		return res, nil, nil
+	}
+	switch action {
+	case "history":
+		hist, err := t.Client.MemoryHistory(ctx, args.MemoryID)
+		if err != nil {
+			return errResult("memory_evolve(history): %v", err), nil, nil
+		}
+		return textResult(daemon.RenderMemoryHistory(hist)), nil, nil
+	case "supersede":
+		if args.SupersededByID <= 0 {
+			return errResult("memory_evolve: superseded_by_id > 0 es requerido para supersede"), nil, nil
+		}
+		res, err := t.Client.InvalidateMemory(ctx, args.MemoryID, args.SupersededByID, args.Reason)
+		if err != nil {
+			return errResult("memory_evolve(supersede): %v", err), nil, nil
+		}
+		return textResult(fmt.Sprintf("memoria #%d reemplazada por #%d (%s)", res.InvalidatedID, res.SupersededByID, res.Status)), nil, nil
+	default:
+		return errResult("memory_evolve: action inválida %q (usar history o supersede)", args.Action), nil, nil
+	}
+}
+
+// --- sprint -----------------------------------------------------------------
+
+// SprintArgs consolida el ciclo SCRUM en un solo tool de alta intención.
+type SprintArgs struct {
+	Action      string `json:"action" jsonschema:"status|start|report|close"`
+	RootPath    string `json:"root_path,omitempty" jsonschema:"ruta absoluta del proyecto (requerida para status/start)"`
+	ProjectName string `json:"project_name,omitempty" jsonschema:"nombre del proyecto (opcional en start)"`
+	Goal        string `json:"goal,omitempty" jsonschema:"objetivo del sprint (requerido en start)"`
+	SprintID    int64  `json:"sprint_id,omitempty" jsonschema:"id del sprint (requerido en report/close)"`
+}
+
+// Sprint ejecuta operaciones de gobernanza SCRUM y Token Burndown contra el daemon.
+func (t *Tools) Sprint(ctx context.Context, _ *mcp.CallToolRequest, args SprintArgs) (*mcp.CallToolResult, any, error) {
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if res := t.ensureDaemon(ctx); res != nil {
+		return res, nil, nil
+	}
+	switch action {
+	case "status":
+		rootPath := strings.TrimSpace(args.RootPath)
+		if rootPath == "" {
+			return errResult("sprint(status): root_path es requerido"), nil, nil
+		}
+		sp, err := t.Client.ActiveSprint(ctx, rootPath)
+		if err != nil {
+			var apiErr *daemon.APIError
+			if errors.As(err, &apiErr) && apiErr.Code == "not_found" {
+				return textResult("sin sprint activo para este proyecto"), nil, nil
+			}
+			return errResult("sprint(status): %v", err), nil, nil
+		}
+		return textResult(fmt.Sprintf("sprint activo #%d (%s): %s", sp.ID, sp.Status, sp.Goal)), nil, nil
+	case "start":
+		rootPath := strings.TrimSpace(args.RootPath)
+		goal := strings.TrimSpace(args.Goal)
+		if rootPath == "" || goal == "" {
+			return errResult("sprint(start): root_path y goal son requeridos"), nil, nil
+		}
+		projectName := strings.TrimSpace(args.ProjectName)
+		if projectName == "" {
+			projectName = filepath.Base(rootPath)
+		}
+		sp, err := t.Client.StartSprint(ctx, daemon.StartSprintRequest{
+			ProjectName: projectName,
+			RootPath:    rootPath,
+			Goal:        goal,
+		})
+		if err != nil {
+			return errResult("sprint(start): %v", err), nil, nil
+		}
+		return textResult(fmt.Sprintf("sprint #%d iniciado: %s", sp.ID, sp.Goal)), nil, nil
+	case "report":
+		if args.SprintID <= 0 {
+			return errResult("sprint(report): sprint_id > 0 es requerido"), nil, nil
+		}
+		rep, err := t.Client.SprintReport(ctx, args.SprintID)
+		if err != nil {
+			return errResult("sprint(report): %v", err), nil, nil
+		}
+		return textResult(daemon.RenderSprintReport(rep)), nil, nil
+	case "close":
+		if args.SprintID <= 0 {
+			return errResult("sprint(close): sprint_id > 0 es requerido"), nil, nil
+		}
+		rep, err := t.Client.CloseSprint(ctx, args.SprintID)
+		if err != nil {
+			return errResult("sprint(close): %v", err), nil, nil
+		}
+		return textResult(fmt.Sprintf("sprint #%d cerrado\n%s", args.SprintID, daemon.RenderSprintReport(rep.Report))), nil, nil
+	default:
+		return errResult("sprint: action inválida %q (usar status, start, report o close)", args.Action), nil, nil
+	}
+}
+
 // --- stats ----------------------------------------------------------------
 
-// StatsArgs son los argumentos del tool "stats" (equivalente MCP de
-// `memwallet stats`, RF-11) — el diferenciador de memwallet frente a
-// Engram: costo medible por sesión/proyecto. Mismos filtros opcionales que
-// el CLI (project_id numérico, from/to RFC3339).
+// StatsArgs son los argumentos del tool "stats" (summary o daily estilo ccusage).
 type StatsArgs struct {
+	Mode      string `json:"mode,omitempty" jsonschema:"summary|daily (default: summary)"`
 	ProjectID int64  `json:"project_id,omitempty" jsonschema:"id numérico del proyecto (opcional)"`
+	Days      int    `json:"days,omitempty" jsonschema:"cantidad de días cuando mode='daily' (default: 14)"`
 	From      string `json:"from,omitempty" jsonschema:"RFC3339, opcional"`
 	To        string `json:"to,omitempty" jsonschema:"RFC3339, opcional"`
 }
 
 func (t *Tools) Stats(ctx context.Context, _ *mcp.CallToolRequest, args StatsArgs) (*mcp.CallToolResult, any, error) {
-	q := daemon.StatsQuery{}
-	if args.ProjectID > 0 {
-		q.ProjectID = &args.ProjectID
+	mode := strings.ToLower(strings.TrimSpace(args.Mode))
+	if mode == "" {
+		mode = "summary"
 	}
+	if res := t.ensureDaemon(ctx); res != nil {
+		return res, nil, nil
+	}
+	var projectID *int64
+	if args.ProjectID > 0 {
+		projectID = &args.ProjectID
+	}
+	if mode == "daily" {
+		days := args.Days
+		if days <= 0 {
+			days = 14
+		}
+		rep, err := t.Client.DailyStats(ctx, projectID, days)
+		if err != nil {
+			return errResult("stats(daily): %v", err), nil, nil
+		}
+		return textResult(daemon.RenderDailyStats(rep)), nil, nil
+	}
+
+	q := daemon.StatsQuery{ProjectID: projectID}
 	from, to, err := daemon.ParseStatsRange(args.From, args.To)
 	if err != nil {
 		return errResult("stats: %v", err), nil, nil
 	}
 	q.From, q.To = from, to
 
-	if res := t.ensureDaemon(ctx); res != nil {
-		return res, nil, nil
-	}
 	st, err := t.Client.Stats(ctx, q)
 	if err != nil {
 		return errResult("stats: %v", err), nil, nil

@@ -29,6 +29,9 @@ const envClaudeProjectsOverride = "MEMWALLET_CLAUDE_PROJECTS"
 // fixtures del scanner). ADR-0012/ADR-0016, mismo patrón que los anteriores.
 const envOpencodeDBOverride = "MEMWALLET_OPENCODE_DB"
 
+// envCodexSessionsOverride anula la ruta de sesiones de Codex CLI (tests, fixtures).
+const envCodexSessionsOverride = "MEMWALLET_CODEX_SESSIONS"
+
 // DataDir devuelve la ruta absoluta del directorio de datos (~/.memwallet),
 // resolviendo el home según la plataforma (ADR-0012):
 //   - Windows: %USERPROFILE%
@@ -123,6 +126,26 @@ func claudeProjectsPathFor(goos string, getenv func(string) string) (string, err
 // fixtures del scanner). La usa el scanner de backfill (internal/opencode).
 func OpencodeDBPath() (string, error) {
 	return opencodeDBPathFor(runtime.GOOS, os.Getenv)
+}
+
+// CodexSessionsPath devuelve el directorio de sesiones rollout-*.jsonl de Codex CLI
+// (prioridad: MEMWALLET_CODEX_SESSIONS → $CODEX_HOME/sessions → <home>/.codex/sessions).
+func CodexSessionsPath() (string, error) {
+	return codexSessionsPathFor(runtime.GOOS, os.Getenv)
+}
+
+func codexSessionsPathFor(goos string, getenv func(string) string) (string, error) {
+	if p := getenv(envCodexSessionsOverride); p != "" {
+		return p, nil
+	}
+	if codexHome := getenv("CODEX_HOME"); codexHome != "" {
+		return filepath.Join(codexHome, "sessions"), nil
+	}
+	home, err := userHome(goos, getenv)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".codex", "sessions"), nil
 }
 
 // opencodeDBPathFor es la versión inyectable de OpencodeDBPath (patrón

@@ -1,6 +1,6 @@
 # memwallet
 
-Contabilidad local-first de costos de tokens y memoria persistente con ciclo de vida para agentes de código (**Claude Code**, **OpenCode**, **MCP**).
+Contabilidad local-first de costos de tokens y memoria persistente con ciclo de vida para cualquier agente de código (**Antigravity**, **Codex CLI**, **Cursor**, **Windsurf**, **Claude Code**, **OpenCode** y clientes **MCP**).
 
 - **Go puro sin CGo** (`modernc.org/sqlite` + FTS5) — un solo binario multi-SO (Windows, WSL, Linux, macOS).
 - **Local-first sin telemetría** — tus datos viven en `~/.memwallet/memwallet.db`.
@@ -17,14 +17,17 @@ memwallet bench
 # 2. Iniciar daemon loopback (127.0.0.1:4141)
 memwallet daemon
 
-# 3. Conectar tus agentes
-memwallet connect opencode       # instala shim plugin de OpenCode
+# 3. Conectar tus agentes (no destructivo, crea backup .bak)
+memwallet connect all --dry-run  # previsualizar clientes detectados
+memwallet connect all            # conectar Antigravity, Codex, Cursor, Windsurf, Claude, OpenCode
+memwallet connect opencode       # instala shim plugin de OpenCode (+ --mcp para registrar MCP)
 memwallet hooks install          # instala hook SessionEnd de Claude Code
-claude mcp add memwallet -- memwallet mcp-serve
+memwallet connect print          # snippet JSON/TOML para Zed, Cline u otro cliente MCP
 
 # 4. Sincronizar historial y ver costos reales (totales o diarios estilo ccusage)
 memwallet sync claude
 memwallet sync opencode
+memwallet sync codex
 memwallet stats
 memwallet stats --daily --days 14
 
@@ -41,7 +44,8 @@ memwallet stats --daily --days 14
 | **Decay + Búsqueda Híbrida RRF** | Vitalidad Ebbinghaus/ACT-R, promoción/archivo lógico, FTS5 BM25 × vitalidad y embeddings opcionales `float32` BLOB + coseno + RRF (`k=60`) en Go puro (`MEMWALLET_EMBED_*`, degradando limpio a FTS5). |
 | **Auto-Fricción y Lecciones** | `OnSynced` en `SessionEnd`/`sync claude` + `friction analyze` detectan 4 señales estructurales y guardan episodios resueltos (`score >= 2.0`) con lecciones redactadas (`NoopClient` offline por defecto, opt-in `MEMWALLET_LLM_*`). |
 | **Contradicciones + Equipo** | `memory supersede`, `memory history` (cadena auditable anti-ciclos), y `memory export\|import` sobre `.memwallet/memory.jsonl` con SHA-256 e idempotencia sanitizada. |
-| **Superficies** | CLI completo, Daemon HTTP loopback (`/v1/*`), Dashboard Web embebido (`go:embed` en `http://127.0.0.1:4141/`), servidor MCP stdio (5 tools: `remember`, `context`, `memory_list`, `memory_search`, `stats`). |
+| **Superficies** | CLI completo, Daemon HTTP loopback (`/v1/*`), Dashboard Web embebido (`go:embed` en `http://127.0.0.1:4141/`), servidor **MCP stdio v2** (7 tools con `Instructions` y `ToolAnnotations`: `context`, `remember`, `memory_search`, `memory_list`, `memory_evolve`, `sprint`, `stats`). |
+| **Multi-IA Universal** | `connect <cliente\|all\|print> [--dry-run] [--command]` con merge JSON/TOML idempotente y `.bak` para Antigravity, Codex CLI, Cursor, Windsurf, Claude Code y OpenCode + `sync codex` con delta accounting. |
 
 ## Seguridad y Privacidad
 

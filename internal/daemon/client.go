@@ -398,3 +398,10 @@ func (c *Client) ListProjects(ctx context.Context) (ListProjectsResponse, error)
 	err := c.do(ctx, http.MethodGet, "/v1/projects", nil, &out)
 	return out, err
 }
+
+// SyncCodex implementa POST /v1/sync/codex (Fase 6, ADR-0023).
+func (c *Client) SyncCodex(ctx context.Context, req SyncCodexRequest) (SyncCodexResponse, error) {
+	var out SyncCodexResponse
+	err := c.do(ctx, http.MethodPost, "/v1/sync/codex", req, &out)
+	return out, err
+}

@@ -371,3 +371,33 @@ func TestDataDirReal(t *testing.T) {
 	}
 	t.Logf("DataDir() en %s = %s", runtime.GOOS, dir)
 }
+
+func TestCodexSessionsPathFor(t *testing.T) {
+	p1, err := codexSessionsPathFor("windows", func(k string) string {
+		if k == "MEMWALLET_CODEX_SESSIONS" {
+			return `D:\custom\codex-sessions`
+		}
+		return ""
+	})
+	if err != nil || p1 != `D:\custom\codex-sessions` {
+		t.Fatalf("override fallo: (%q, %v)", p1, err)
+	}
+	p2, err := codexSessionsPathFor("linux", func(k string) string {
+		if k == "CODEX_HOME" {
+			return "/opt/codex"
+		}
+		return ""
+	})
+	if err != nil || p2 != filepath.Join("/opt/codex", "sessions") {
+		t.Fatalf("CODEX_HOME fallo: (%q, %v)", p2, err)
+	}
+	p3, err := codexSessionsPathFor("linux", func(k string) string {
+		if k == "HOME" {
+			return "/home/dev"
+		}
+		return ""
+	})
+	if err != nil || p3 != filepath.Join("/home/dev", ".codex", "sessions") {
+		t.Fatalf("default fallo: (%q, %v)", p3, err)
+	}
+}

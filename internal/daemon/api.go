@@ -15,6 +15,7 @@ import (
 
 	"memwallet/internal/buildinfo"
 	"memwallet/internal/claude"
+	"memwallet/internal/codex"
 	"memwallet/internal/daemon/webui"
 	"memwallet/internal/extractor"
 	"memwallet/internal/friction"
@@ -47,6 +48,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /v1/projects/{id}", s.handleProjectByID)   // adición B5 (T-22)
 	m.HandleFunc("POST /v1/sync/claude", s.handleSyncClaude)     // REQ-C (T-10)
 	m.HandleFunc("POST /v1/sync/opencode", s.handleSyncOpencode) // ADR-0016
+	m.HandleFunc("POST /v1/sync/codex", s.handleSyncCodex)       // ADR-0023
 	m.HandleFunc("POST /v1/sprints", s.handleStartSprint)
 	m.HandleFunc("GET /v1/sprints/active", s.handleActiveSprint)
 	m.HandleFunc("POST /v1/sprints/{id}/close", s.handleCloseSprint)
@@ -1758,4 +1760,71 @@ func (s *Server) handleWebUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(webui.IndexHTML)
+}
+
+// --- Fase 6 (ADR-0023): Codex CLI backfill ---------------------------------
+
+// SyncCodexRequest parametriza POST /v1/sync/codex.
+type SyncCodexRequest struct {
+	DryRun         bool   `json:"dry_run"`
+	Project        string `json:"project,omitempty"`
+	Since          string `json:"since,omitempty"`
+	Force          bool   `json:"force"`
+	ThresholdHours int    `json:"threshold_hours,omitempty"`
+}
+
+// SyncCodexResponse resume el resultado de POST /v1/sync/codex.
+type SyncCodexResponse struct {
+	Scanned  int      `json:"scanned"`
+	Synced   int      `json:"synced"`
+	Skipped  int      `json:"skipped"`
+	Errors   int      `json:"errors"`
+	Sessions []string `json:"sessions"`
+}
+
+func (s *Server) handleSyncCodex(w http.ResponseWriter, r *http.Request) {
+	if s.deps.CodexScanner == nil {
+		writeErrorf(w, http.StatusServiceUnavailable, "unavailable", "codex scanner no configurado")
+		return
+	}
+	var req SyncCodexRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "body inválido: %v", err)
+		return
+	}
+	if req.ThresholdHours < 0 {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "threshold_hours no puede ser negativo")
+		return
+	}
+	var since time.Time
+	if req.Since != "" {
+		parsed, err := time.Parse(time.RFC3339, req.Since)
+		if err != nil {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "since inválido (esperado RFC3339): %v", err)
+			return
+		}
+		since = parsed.UTC()
+	}
+	var threshold time.Duration
+	if req.ThresholdHours > 0 {
+		threshold = time.Duration(req.ThresholdHours) * time.Hour
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
+	defer cancel()
+	res, err := s.deps.CodexScanner.Run(ctx, codex.ScanOptions{
+		DryRun:    req.DryRun,
+		Project:   req.Project,
+		Since:     since,
+		Force:     req.Force,
+		Threshold: threshold,
+	})
+	if err != nil {
+		writeErrorf(w, http.StatusInternalServerError, "internal", "sync codex: %v", err)
+		return
+	}
+	if res.Sessions == nil {
+		res.Sessions = []string{}
+	}
+	writeJSON(w, http.StatusOK, SyncCodexResponse(res))
 }

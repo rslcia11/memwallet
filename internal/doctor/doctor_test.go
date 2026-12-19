@@ -89,3 +89,20 @@ func TestDoctorRun_MissingIntegrationsAndPartialLLM(t *testing.T) {
 		t.Fatalf("faltan hints accionables: %s", rendered)
 	}
 }
+
+func TestDoctorRun_MCPClientsStatus(t *testing.T) {
+	rep := Run(context.Background(), Deps{
+		MCPStatus: func() ([]string, []string) {
+			return []string{"antigravity", "codex"}, []string{"antigravity", "codex", "windsurf"}
+		},
+	})
+	found := false
+	for _, c := range rep.Checks {
+		if c.Name == "mcp_clients" && c.Status == StatusOK && strings.Contains(c.Detail, "antigravity, codex") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("check mcp_clients inesperado: %+v", rep.Checks)
+	}
+}

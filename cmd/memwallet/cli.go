@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -32,6 +33,8 @@ import (
 	"memwallet/internal/bench"
 	"memwallet/internal/buildinfo"
 	"memwallet/internal/claude"
+	"memwallet/internal/codex"
+	"memwallet/internal/connect"
 	"memwallet/internal/daemon"
 	"memwallet/internal/doctor"
 	"memwallet/internal/extractor"
@@ -79,10 +82,10 @@ Uso:
   memwallet daemon [--hooks-claude] [--scan-claude] [--scan-claude-interval <dur>]
                    [--scan-opencode] [--scan-opencode-interval <dur>]
                                                arranca el daemon HTTP loopback /v1
-  memwallet mcp-serve                          servidor MCP stdio (ADR-0017): levanta el daemon
-                                               si hace falta y expone remember/context/
-                                               memory_list/stats como tools. Registrar con
-                                               claude mcp add memwallet -- memwallet mcp-serve
+  memwallet mcp-serve                          servidor MCP stdio v2 (ADR-0023): levanta el daemon
+                                               si hace falta y expone context/remember/
+                                               memory_search/memory_list/memory_evolve/
+                                               sprint/stats con Instructions y ToolAnnotations.
   memwallet health                             estado del daemon (status/version/db)
   memwallet stats [--project <id>] [--from RFC3339] [--to RFC3339] [--daily] [--days <n>]
                                                costo por sesión/proyecto/día + % cache (RF-11)
@@ -103,12 +106,17 @@ Uso:
   memwallet sprint status                      estado + burndown del sprint activo (REQ-S3)
   memwallet sprint close [--id <id>]           cierra sprint con retrospectiva automática (REQ-M2)
   memwallet sprint report [--id <id>]          reporte burndown y ahorro de caché (REQ-S3)
-  memwallet connect opencode                   instala el shim en los plugins de opencode (RF-9)
+  memwallet connect <cliente|all|print> [--dry-run] [--command <bin>] [--mcp]
+                                               conecta MCP v2 en antigravity|codex|cursor|
+                                               windsurf|claude|opencode (sin destruir otros MCPs).
+                                               'connect opencode' instala además el shim (RF-9)
   memwallet hooks install|uninstall            instala/revierte el hook SessionEnd de Claude Code (RF-14)
   memwallet sync claude [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
                                                escanea ~/.claude/projects/*/ y sincroniza transcripts (REQ-A)
   memwallet sync opencode [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
                                                escanea opencode.db y sincroniza sesiones (ADR-0016)
+  memwallet sync codex [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]
+                                               escanea ~/.codex/sessions/**/rollout-*.jsonl (ADR-0023)
   memwallet version                            muestra versión, commit, fecha y plataforma
   memwallet doctor [--json]                    diagnostica DB, daemon, shim, hooks y env LLM (sin secretos)
   memwallet bench [--from-db] [--json]         harness reproducible de KPIs (sintético o vía daemon vivo)
@@ -195,8 +203,15 @@ func run(args []string, stdout, stderr io.Writer, newClient func() *daemon.Clien
 		if !injected {
 			factory = syncClaudeClient
 		}
-		if len(args) > 1 && args[1] == "opencode" {
-			err = cmdSyncOpencode(ctx, args[1:], factory, stdout)
+		if len(args) > 1 {
+			switch args[1] {
+			case "opencode":
+				err = cmdSyncOpencode(ctx, args[1:], factory, stdout)
+			case "codex":
+				err = cmdSyncCodex(ctx, args[1:], factory, stdout)
+			default:
+				err = cmdSyncClaude(ctx, args[1:], factory, stdout)
+			}
 		} else {
 			err = cmdSyncClaude(ctx, args[1:], factory, stdout)
 		}
@@ -301,6 +316,13 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Logger:   logger,
 	})
 	opencodeScanner := opencode.NewScanner(opencode.ScannerDeps{Syncer: opencodeSyncer, Logger: logger})
+	codexSyncer := codex.NewSyncer(codex.SyncDeps{
+		Sessions: store.NewSessionRepo(st.DB()),
+		Requests: store.NewRequestRepo(st.DB()),
+		Pricer:   wallet.NewPricer(pricing),
+		Logger:   logger,
+	})
+	codexScanner := codex.NewScanner(codex.ScannerDeps{Syncer: codexSyncer, Logger: logger})
 	sprintSvc := sprint.New(sprint.Deps{
 		Sprints:  store.NewSprintRepo(st.DB()),
 		Memories: store.NewMemoryRepo(st.DB()),
@@ -317,6 +339,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Memory:          memSvc,
 		Scanner:         scanner,
 		OpencodeScanner: opencodeScanner,
+		CodexScanner:    codexScanner,
 		Sprints:         sprintSvc,
 		Episodes:        epRepo,
 		Extractor:       extSvc,
@@ -959,25 +982,102 @@ func parseSprintIDOrActive(ctx context.Context, args []string, cmdName string, c
 	return sp.ID, nil
 }
 
-// --- connect opencode ------------------------------------------------------
+// --- connect universal (RF-9, ADR-0023) ------------------------------------
 
-// cmdConnect despacha `memwallet connect` (v0.1: solo `opencode`, T-21).
+// cmdConnect despacha `memwallet connect <cliente|all|print>` preservando
+// `memwallet connect opencode` para instalar el shim embebido (RF-9) y
+// registrando MCP v2 de forma no destructiva e idempotente en los 6 clientes.
 func cmdConnect(args []string, stdout io.Writer) error {
-	if len(args) != 1 || args[0] != "opencode" {
-		return errors.New("connect: uso: memwallet connect opencode")
+	if len(args) == 0 {
+		return errors.New("connect: uso: memwallet connect <antigravity|codex|cursor|windsurf|claude|opencode|all|print> [--dry-run] [--command <bin>] [--mcp]")
 	}
-	res, err := opencode.InstallOpenCodePlugin()
+	targetRaw := args[0]
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dryRun := fs.Bool("dry-run", false, "mostrar el cambio sin escribir en disco")
+	command := fs.String("command", "memwallet", "binario a registrar en command del cliente MCP")
+	withMCP := fs.Bool("mcp", false, "en connect opencode, registrar también el bloque MCP en opencode.json")
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	if fs.NArg() != 0 {
+		return errors.New("connect: uso: memwallet connect <antigravity|codex|cursor|windsurf|claude|opencode|all|print> [--dry-run] [--command <bin>] [--mcp]")
+	}
+
+	if targetRaw == "print" {
+		fmt.Fprintln(stdout, connect.RenderGenericSnippet(*command))
+		return nil
+	}
+
+	opts := connect.Options{
+		Command: *command,
+		Args:    []string{"mcp-serve"},
+		DryRun:  *dryRun,
+	}
+
+	if targetRaw == "all" {
+		statuses := connect.DetectAll(runtime.GOOS, os.Getenv, "")
+		connectedCount := 0
+		for _, st := range statuses {
+			if !st.ConfigExists {
+				fmt.Fprintf(stdout, "[skip] %s (%s no existe)\n", st.Target, st.ConfigPath)
+				continue
+			}
+			res, err := connect.Connect(st.Target, opts)
+			if err != nil {
+				return fmt.Errorf("connect %s: %w", st.Target, err)
+			}
+			printConnectResult(stdout, res)
+			connectedCount++
+		}
+		if connectedCount == 0 {
+			fmt.Fprintln(stdout, "no se detectó configuración existente; usá 'memwallet connect <cliente>' o 'memwallet connect print'")
+		}
+		return nil
+	}
+
+	target, err := connect.ParseTarget(targetRaw)
 	if err != nil {
-		return fmt.Errorf("connect opencode: %w", err)
+		return err
 	}
-	verb := "actualizado"
-	if res.CreatedDir {
-		verb = "instalado"
+
+	if target == connect.TargetOpenCode && !*dryRun {
+		res, err := opencode.InstallOpenCodePlugin()
+		if err != nil {
+			return fmt.Errorf("connect opencode: %w", err)
+		}
+		verb := "actualizado"
+		if res.CreatedDir {
+			verb = "instalado"
+		}
+		fmt.Fprintf(stdout, "shim %s en %s\n", verb, res.PluginPath)
+		fmt.Fprintln(stdout, "\nActivación: reiniciá opencode para que cargue el plugin.")
+		fmt.Fprintln(stdout, "Kill switch: MEMWALLET_DISABLED=1 apaga el shim sin desinstalarlo (RF-9).")
+		if !*withMCP {
+			return nil
+		}
+		fmt.Fprintln(stdout)
 	}
-	fmt.Fprintf(stdout, "shim %s en %s\n", verb, res.PluginPath)
-	fmt.Fprintln(stdout, "\nActivación: reiniciá opencode para que cargue el plugin.")
-	fmt.Fprintln(stdout, "Kill switch: MEMWALLET_DISABLED=1 apaga el shim sin desinstalarlo (RF-9).")
+
+	res, err := connect.Connect(target, opts)
+	if err != nil {
+		return fmt.Errorf("connect %s: %w", target, err)
+	}
+	printConnectResult(stdout, res)
 	return nil
+}
+
+func printConnectResult(stdout io.Writer, res connect.Result) {
+	switch {
+	case res.DryRun && res.Changed:
+		fmt.Fprintf(stdout, "[dry-run] %s -> %s\n%s", res.Target, res.ConfigPath, res.Preview)
+	case !res.Changed:
+		fmt.Fprintf(stdout, "[ok] %s ya conectado en %s (sin cambios)\n", res.Target, res.ConfigPath)
+	case res.BackedUp:
+		fmt.Fprintf(stdout, "[ok] %s conectado en %s (backup .bak creado)\n", res.Target, res.ConfigPath)
+	default:
+		fmt.Fprintf(stdout, "[ok] %s conectado en %s\n", res.Target, res.ConfigPath)
+	}
 }
 
 // --- hooks claude (RF-14, REQ-14.5) -----------------------------------------
@@ -1122,6 +1222,45 @@ func cmdSyncOpencode(ctx context.Context, args []string, newClient func() *daemo
 	return nil
 }
 
+// --- sync codex (ADR-0023) -------------------------------------------------
+
+// cmdSyncCodex implementa `memwallet sync codex`: escanea
+// ~/.codex/sessions/**/rollout-*.jsonl y sincroniza sesiones vía
+// POST /v1/sync/codex (Client.SyncCodex, ADR-0011).
+func cmdSyncCodex(ctx context.Context, args []string, newClient func() *daemon.Client, stdout io.Writer) error {
+	if len(args) == 0 || args[0] != "codex" {
+		return errors.New("sync: uso: memwallet sync codex [--dry-run] [--project <path>] [--since RFC3339] [--force] [--threshold <horas>]")
+	}
+	fs := flag.NewFlagSet("sync codex", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dryRun := fs.Bool("dry-run", false, "listar las sesiones a sincronizar sin escribir")
+	project := fs.String("project", "", "filtrar por prefijo del cwd de la sesión")
+	sinceRaw := fs.String("since", "", "solo sesiones con actividad posterior a RFC3339")
+	force := fs.Bool("force", false, "ignorar el umbral de actividad (mantiene el dedupe)")
+	thresholdHours := fs.Int("threshold", 0, "umbral de actividad en horas (default 24h)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("sync codex: %w", err)
+	}
+
+	resp, err := newClient().SyncCodex(ctx, daemon.SyncCodexRequest{
+		DryRun:         *dryRun,
+		Project:        *project,
+		Since:          *sinceRaw,
+		Force:          *force,
+		ThresholdHours: *thresholdHours,
+	})
+	if err != nil {
+		return fmt.Errorf("sync codex: %w", err)
+	}
+
+	fmt.Fprintf(stdout, "scanned: %d, sincronizados: %d, saltados: %d, errores: %d\n",
+		resp.Scanned, resp.Synced, resp.Skipped, resp.Errors)
+	for _, s := range resp.Sessions {
+		fmt.Fprintf(stdout, "  %s\n", s)
+	}
+	return nil
+}
+
 // --- doctor / bench (Fase 4, ADR-0021) -------------------------------------
 
 func cmdDoctor(ctx context.Context, args []string, c *daemon.Client, stdout io.Writer) error {
@@ -1146,6 +1285,17 @@ func cmdDoctor(ctx context.Context, args []string, c *daemon.Client, stdout io.W
 		ClaudePath:  paths.ClaudeSettingsPath,
 		Stat:        os.Stat,
 		ReadFile:    os.ReadFile,
+		MCPStatus: func() (connected, detected []string) {
+			for _, st := range connect.DetectAll(runtime.GOOS, os.Getenv, "") {
+				if st.ConfigExists {
+					detected = append(detected, string(st.Target))
+				}
+				if st.Connected {
+					connected = append(connected, string(st.Target))
+				}
+			}
+			return connected, detected
+		},
 	})
 	if *asJSON {
 		enc := json.NewEncoder(stdout)

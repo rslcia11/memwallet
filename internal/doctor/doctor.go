@@ -48,6 +48,7 @@ type Deps struct {
 	ClaudePath  func() (string, error)
 	Stat        func(string) (os.FileInfo, error)
 	ReadFile    func(string) ([]byte, error)
+	MCPStatus   func() (connected, detected []string)
 }
 
 const (
@@ -198,6 +199,33 @@ func Run(ctx context.Context, d Deps) Report {
 		})
 	} else {
 		add(Check{Name: "kill_switch", Status: StatusOK, Detail: "inactivo"})
+	}
+
+	// 7. Clientes MCP conectados (opcional).
+	if d.MCPStatus != nil {
+		connected, detected := d.MCPStatus()
+		switch {
+		case len(connected) > 0:
+			add(Check{
+				Name:   "mcp_clients",
+				Status: StatusOK,
+				Detail: fmt.Sprintf("conectados: %s (detectados: %d)", strings.Join(connected, ", "), len(detected)),
+			})
+		case len(detected) > 0:
+			add(Check{
+				Name:   "mcp_clients",
+				Status: StatusWarn,
+				Detail: fmt.Sprintf("detectados sin memwallet: %s", strings.Join(detected, ", ")),
+				Hint:   "conectalos con: memwallet connect all",
+			})
+		default:
+			add(Check{
+				Name:   "mcp_clients",
+				Status: StatusWarn,
+				Detail: "no se detectaron clientes MCP conocidos",
+				Hint:   "usá: memwallet connect print",
+			})
+		}
 	}
 
 	return rep

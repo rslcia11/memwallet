@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"memwallet/internal/claude"
+	"memwallet/internal/codex"
 	"memwallet/internal/opencode"
 	"memwallet/internal/sprint"
 	"memwallet/internal/store"
@@ -86,6 +87,11 @@ type ClaudeScanner interface {
 // toca opencode.db directamente (mismo patrón que ClaudeScanner).
 type OpencodeScanner interface {
 	Run(ctx context.Context, opts opencode.ScanOptions) (opencode.ScanResult, error)
+}
+
+// CodexScanner es el seam opcional del backfill de sesiones Codex CLI (ADR-0023).
+type CodexScanner interface {
+	Run(ctx context.Context, opts codex.ScanOptions) (codex.ScanResult, error)
 }
 
 // SprintService define el contrato del servicio SCRUM consumido por los

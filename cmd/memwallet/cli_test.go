@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"memwallet/internal/claude"
+	"memwallet/internal/codex"
 	"memwallet/internal/daemon"
 	"memwallet/internal/extractor"
 	"memwallet/internal/llm"
@@ -100,6 +101,16 @@ func setupDaemonServerCLIWithDir(t *testing.T) (*daemon.Server, *daemon.Client, 
 			}),
 			Logger: log.New(io.Discard, "opencode/scanner: ", 0),
 			DBPath: filepath.Join(t.TempDir(), "opencode", "opencode.db"),
+		}),
+		CodexScanner: codex.NewScanner(codex.ScannerDeps{
+			Syncer: codex.NewSyncer(codex.SyncDeps{
+				Sessions: store.NewSessionRepo(st.DB()),
+				Requests: store.NewRequestRepo(st.DB()),
+				Pricer:   wallet.NewPricer(pricing),
+				Logger:   log.New(io.Discard, "codex/sync: ", 0),
+			}),
+			Logger:      log.New(io.Discard, "codex/scanner: ", 0),
+			SessionsDir: filepath.Join(t.TempDir(), "codex", "sessions"),
 		}),
 	})
 	if err := srv.Start("127.0.0.1:0"); err != nil {
@@ -474,8 +485,39 @@ func TestCmdConnectSubcomandoInvalido(t *testing.T) {
 	if code != exitError {
 		t.Errorf("code = %d, want %d", code, exitError)
 	}
-	if !strings.Contains(stderr, "connect opencode") {
-		t.Errorf("stderr = %q, want uso de connect opencode", stderr)
+	if !strings.Contains(stderr, "antigravity|codex|cursor|windsurf|claude|opencode|all|print") {
+		t.Errorf("stderr = %q, want uso universal de connect", stderr)
+	}
+}
+
+func TestCmdConnectUniversalDryRunAndPrint(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("CODEX_HOME", "")
+
+	// print
+	code, stdout, stderr := runCLI(t, nil, "connect", "print")
+	if code != exitOK || !strings.Contains(stdout, `"mcpServers"`) || !strings.Contains(stdout, "[mcp_servers.memwallet]") {
+		t.Fatalf("connect print: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// antigravity --dry-run (no crea archivo)
+	code, stdout, stderr = runCLI(t, nil, "connect", "antigravity", "--dry-run")
+	if code != exitOK || !strings.Contains(stdout, "[dry-run] antigravity") || !strings.Contains(stdout, `"mcp-serve"`) {
+		t.Fatalf("connect antigravity --dry-run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, ".gemini", "antigravity", "mcp_config.json")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run no debía crear mcp_config.json")
+	}
+
+	// codex --dry-run (no crea config.toml)
+	code, stdout, stderr = runCLI(t, nil, "connect", "codex", "--dry-run")
+	if code != exitOK || !strings.Contains(stdout, "[dry-run] codex") || !strings.Contains(stdout, "[mcp_servers.memwallet]") {
+		t.Fatalf("connect codex --dry-run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, ".codex", "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run no debía crear config.toml")
 	}
 }
 
@@ -1182,5 +1224,16 @@ func TestCmdStatsDailyAndAutoFrictionHook(t *testing.T) {
 	}
 	if epsAfter, _ := epRepo.ListEpisodes(ctx, proj.ID, 10); len(epsAfter) != 1 {
 		t.Fatalf("traza limpia no debía crear episodios: %+v", epsAfter)
+	}
+}
+
+func TestCmdSyncCodexDryRun(t *testing.T) {
+	srv, _ := setupDaemonServerCLI(t)
+	t.Setenv("MEMWALLET_URL", "http://"+srv.Addr())
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"sync", "codex", "--dry-run"}, &stdout, &stderr, nil)
+	if code != exitOK || !strings.Contains(stdout.String(), "scanned: 0") {
+		t.Fatalf("sync codex --dry-run: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

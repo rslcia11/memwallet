@@ -49,6 +49,7 @@ type Deps struct {
 	Sprints         SprintService      // Fase 3A (ADR-0019): opcional, sprints SCRUM
 	Episodes        EpisodeRepo        // Fase 3B (ADR-0020): opcional, episodios de fricción
 	Extractor       *extractor.Service // Fase 3B (ADR-0020): opcional, extractor de lecciones
+	CodexScanner    CodexScanner       // Fase 6 (ADR-0023): opcional, backfill sesiones Codex CLI
 }
 
 // Server es el daemon HTTP loopback /v1 (RF-7). El router es un
