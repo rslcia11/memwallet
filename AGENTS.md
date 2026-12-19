@@ -36,5 +36,5 @@ Nunca ejecutar `go build` tras cambios sin pedido explícito del usuario (regla 
 - Fase 3A (`fase3-sprints-cerebro`, ADR-0019): completa y archivada (sprints SCRUM + burndown, decay Ebbinghaus/ACT-R, FTS5 `memory_search` y framing XML anti-poisoning)
 - Fase 3B (`fase3b-friccion-contradicciones`, ADR-0020): completa y archivada (detector de fricción `episodes`, extractor redact-first con `NoopClient`/LLM opt-in, contradicciones `supersede`/`history` y sync Git `.memwallet/memory.jsonl`)
 - Fase 4 (`fase4-lanzamiento`, ADR-0021): completa y archivada (`buildinfo`, `version`, `doctor`, `bench` dual, GoReleaser v2, workflows CI/release, instaladores SHA-256, `LICENSE` Apache 2.0 oficial, `README.md`)
-- Fase 5 (`fase5-v11-autonoma`, ADR-0022): aplicada (auto-fricción `OnSynced`, `stats --daily` + `NormalizeRootPath` Windows, búsqueda híbrida RRF `float32` BLOB y dashboard Web UI `go:embed` en `http://127.0.0.1:4141/`)
+- Fase 5 (`fase5-v11-autonoma`, ADR-0022): completa y archivada (auto-fricción `OnSynced`, `stats --daily` + `NormalizeRootPath` Windows, búsqueda híbrida RRF `float32` BLOB y dashboard Web UI `go:embed` en `http://127.0.0.1:4141/`)
 - Snapshot más reciente: `docs/estado-2026-12-18.md` (ver sección 12 del `DOCUMENTO_MAESTRO.md` para el protocolo de auditoría)
