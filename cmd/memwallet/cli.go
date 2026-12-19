@@ -35,6 +35,7 @@ import (
 	"memwallet/internal/daemon"
 	"memwallet/internal/doctor"
 	"memwallet/internal/extractor"
+	"memwallet/internal/friction"
 	"memwallet/internal/hooks"
 	"memwallet/internal/llm"
 	"memwallet/internal/mcpserver"
@@ -83,8 +84,8 @@ Uso:
                                                memory_list/stats como tools. Registrar con
                                                claude mcp add memwallet -- memwallet mcp-serve
   memwallet health                             estado del daemon (status/version/db)
-  memwallet stats [--project <id>] [--from RFC3339] [--to RFC3339]
-                                               costo por sesión/proyecto + % cache (RF-11)
+  memwallet stats [--project <id>] [--from RFC3339] [--to RFC3339] [--daily] [--days <n>]
+                                               costo por sesión/proyecto/día + % cache (RF-11)
   memwallet remember <nota>                    guarda una memoria del proyecto actual (RF-12)
   memwallet context preview --project <id>     dry-run del envelope EXACTO que inyectaría el shim (Q3)
   memwallet memory list [--project <id>] [--session <id>] [--type <t>] [--scope <s>] [--limit <n>]
@@ -122,6 +123,11 @@ Env:
   MEMWALLET_LLM_URL        URL base OpenAI-compatible opcional para extracción/contradicciones (OFF por defecto)
   MEMWALLET_LLM_MODEL      modelo LLM opcional cuando MEMWALLET_LLM_URL está configurada
   MEMWALLET_LLM_API_KEY    API key opcional (Bearer) para MEMWALLET_LLM_URL
+  MEMWALLET_EMBED_URL      URL base OpenAI-compatible opcional para embeddings híbridos RRF (OFF por defecto)
+  MEMWALLET_EMBED_MODEL    modelo de embeddings opcional cuando MEMWALLET_EMBED_URL está configurada
+  MEMWALLET_EMBED_API_KEY  API key opcional (Bearer) para MEMWALLET_EMBED_URL
+
+Web UI local: http://127.0.0.1:4141/ (embebida offline al correr 'memwallet daemon')
 `
 
 // newClientDefault construye el client del contrato contra el daemon local
@@ -260,11 +266,17 @@ func runDaemon(args []string, stderr io.Writer) int {
 	}
 
 	llmClient := llm.FromEnv(os.Getenv)
+	embedClient := llm.EmbedderFromEnv(os.Getenv)
 	memSvc := memory.New(memory.RedactorFunc(redact.Redact),
 		store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
 	if llmClient.Enabled() {
 		memSvc.WithJudge(memory.NewLLMContradictionJudge(llmClient, memory.RedactorFunc(redact.Redact)))
 	}
+	if embedClient.Enabled() {
+		memSvc.WithEmbedder(embedClient, store.NewEmbeddingRepo(st.DB()))
+	}
+	epRepo := store.NewEpisodeRepo(st.DB())
+	extSvc := extractor.New(llmClient)
 	// Composición root única (D1): el MISMO syncer alimenta los hooks y el
 	// scanner de backfill (REQ-A); el scanner con ProjectsDir "" resuelve
 	// el dir real vía paths.ClaudeProjectsPath() (ADR-0012).
@@ -274,6 +286,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Requests: store.NewRequestRepo(st.DB()),
 		Pricer:   wallet.NewPricer(pricing),
 		Logger:   logger,
+		OnSynced: buildAutoFrictionHook(epRepo, extSvc, memSvc, logger),
 	})
 	scanner := claude.NewScanner(claude.ScannerDeps{Syncer: syncer, Logger: logger})
 	// Homólogo para opencode.db (ADR-0016): mismo criterio D1 (un único
@@ -305,8 +318,8 @@ func runDaemon(args []string, stderr io.Writer) int {
 		Scanner:         scanner,
 		OpencodeScanner: opencodeScanner,
 		Sprints:         sprintSvc,
-		Episodes:        store.NewEpisodeRepo(st.DB()),
-		Extractor:       extractor.New(llmClient),
+		Episodes:        epRepo,
+		Extractor:       extSvc,
 	})
 	registerClaudeHooks(srv, hooksClaudeEnabled(f.hooksClaude), logger, syncer)
 	if err := srv.Start(daemon.DefaultAddr); err != nil {
@@ -560,14 +573,26 @@ func cmdStats(ctx context.Context, args []string, c *daemon.Client, stdout io.Wr
 	projectID := fs.Int64("project", 0, "filtrar por proyecto")
 	fromRaw := fs.String("from", "", "desde (RFC3339)")
 	toRaw := fs.String("to", "", "hasta (RFC3339)")
+	daily := fs.Bool("daily", false, "agrupar por día UTC (estilo ccusage)")
+	days := fs.Int("days", 14, "cantidad de días con --daily")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("stats: %w", err)
 	}
 
-	q := daemon.StatsQuery{}
+	var pid *int64
 	if *projectID > 0 {
-		q.ProjectID = projectID
+		pid = projectID
 	}
+	if *daily {
+		rep, err := c.DailyStats(ctx, pid, *days)
+		if err != nil {
+			return fmt.Errorf("stats --daily: %w", err)
+		}
+		fmt.Fprint(stdout, daemon.RenderDailyStats(rep))
+		return nil
+	}
+
+	q := daemon.StatsQuery{ProjectID: pid}
 	from, to, err := daemon.ParseStatsRange(*fromRaw, *toRaw)
 	if err != nil {
 		return fmt.Errorf("stats: %w", err)
@@ -1176,4 +1201,76 @@ func cmdBench(ctx context.Context, args []string, c *daemon.Client, stdout io.Wr
 		return errors.New("bench: algún gate KPI no pasó")
 	}
 	return nil
+}
+
+// buildAutoFrictionHook conecta SessionEnd/sync claude con el detector de fricción:
+// solo persiste episodios resueltos con FrictionScore >= 2.0 y extrae lecciones redactadas.
+func buildAutoFrictionHook(epRepo *store.EpisodeRepo, extSvc *extractor.Service, memSvc *memory.Service, logger *log.Logger) func(context.Context, claude.SyncedSessionInfo) error {
+	detector := friction.New(friction.DefaultConfig())
+	return func(ctx context.Context, info claude.SyncedSessionInfo) error {
+		if info.TranscriptPath == "" || info.ProjectID <= 0 {
+			return nil
+		}
+		f, err := os.Open(info.TranscriptPath)
+		if err != nil {
+			return fmt.Errorf("auto-friction open transcript: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		events, err := claude.ParseToolEvents(f)
+		if err != nil {
+			return fmt.Errorf("auto-friction parse events: %w", err)
+		}
+		ep := detector.Analyze(events)
+		if !ep.Detected || !ep.Resolved || ep.FrictionScore < 2.0 {
+			return nil
+		}
+
+		sigBytes, err := json.Marshal(ep.Signals)
+		if err != nil {
+			return fmt.Errorf("auto-friction marshal signals: %w", err)
+		}
+		sessID := info.SessionID
+		savedEp, err := epRepo.SaveEpisode(ctx, store.SaveEpisodeParams{
+			ProjectID:   info.ProjectID,
+			SessionID:   &sessID,
+			Kind:        ep.Kind,
+			Severity:    ep.Severity,
+			Summary:     ep.Summary,
+			SignalCount: ep.SignalCount,
+			SignalsJSON: string(sigBytes),
+			Resolved:    ep.Resolved,
+		})
+		if err != nil {
+			return fmt.Errorf("auto-friction save episode: %w", err)
+		}
+
+		extRes, err := extSvc.Extract(ctx, extractor.Input{
+			ProjectID: info.ProjectID,
+			Episode:   ep,
+		})
+		if err != nil {
+			return fmt.Errorf("auto-friction extract: %w", err)
+		}
+		for _, cand := range extRes.Memories {
+			if _, sErr := memSvc.SaveMemoryAndResolve(ctx, store.SaveMemoryParams{
+				ProjectID:  info.ProjectID,
+				SessionID:  &sessID,
+				EpisodeID:  &savedEp.ID,
+				Type:       cand.Type,
+				Scope:      cand.Scope,
+				Source:     "claude-code",
+				Content:    cand.Content,
+				Tags:       cand.Tags,
+				Confidence: cand.Confidence,
+			}); sErr != nil {
+				return fmt.Errorf("auto-friction save memory: %w", sErr)
+			}
+		}
+		if logger != nil {
+			logger.Printf("auto-friction: sesión #%d → episodio #%d (score=%.1f, lecciones=%d)",
+				info.SessionID, savedEp.ID, ep.FrictionScore, len(extRes.Memories))
+		}
+		return nil
+	}
 }

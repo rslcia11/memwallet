@@ -69,6 +69,7 @@ func TestMigrateFromScratch(t *testing.T) {
 		{4, "0004_requests_cache_write_tokens"},
 		{5, "0005_fase3_sprints_fts5"},
 		{6, "0006_fase3b_episodes_team"},
+		{7, "0007_fase5_embeddings"},
 	}
 	var got int
 	for rows.Next() {
@@ -97,7 +98,7 @@ func TestMigrateFromScratch(t *testing.T) {
 	// Todas las tablas del design §2 (más schema_migrations y memories_fts).
 	wantTables := []string{
 		"schema_migrations", "projects", "sprints", "sessions",
-		"requests", "memories", "memories_fts", "episodes",
+		"requests", "memories", "memories_fts", "episodes", "memory_embeddings",
 	}
 	for _, tbl := range wantTables {
 		var cnt int
@@ -118,6 +119,7 @@ func TestMigrateFromScratch(t *testing.T) {
 		"idx_memories_project", "idx_memories_session", "idx_memories_invalid",
 		"idx_sessions_external_id", "idx_memories_sprint", "idx_sprints_active_project",
 		"idx_episodes_project_created", "idx_episodes_session", "idx_memories_project_hash",
+		"idx_memory_embeddings_model",
 	}
 	for _, idx := range wantIndexes {
 		var cnt int
@@ -200,8 +202,8 @@ func TestMigrateIdempotent(t *testing.T) {
 	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations error = %v", err)
 	}
-	if n != 6 {
-		t.Errorf("schema_migrations tiene %d filas, want 6", n)
+	if n != 7 {
+		t.Errorf("schema_migrations tiene %d filas, want 7", n)
 	}
 }
 

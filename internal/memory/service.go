@@ -16,6 +16,7 @@ import (
 	"sort"
 	"time"
 
+	"memwallet/internal/llm"
 	"memwallet/internal/redact"
 	"memwallet/internal/store"
 )
@@ -77,12 +78,14 @@ type SearchResult struct {
 // reinyección cache-aware con hits/vitality (RF-6/REQ-M1), remember manual
 // con redacción + guard anti-poisoning (RF-12/REQ-SEC1) y búsqueda FTS5.
 type Service struct {
-	redactor Redactor
-	memory   Repo
-	sessions SessionRepo
-	judge    ContradictionJudge
-	now      func() time.Time
-	decay    DecayConfig
+	redactor  Redactor
+	memory    Repo
+	sessions  SessionRepo
+	judge     ContradictionJudge
+	embedder  llm.EmbeddingClient
+	embedRepo EmbeddingRepo
+	now       func() time.Time
+	decay     DecayConfig
 }
 
 // New construye el Service con DI explícita (RNF-2): redactor inyectable y
@@ -100,6 +103,13 @@ func New(redactor Redactor, memory Repo, sessions SessionRepo) *Service {
 // WithJudge configura un ContradictionJudge opcional para resolver contradicciones.
 func (s *Service) WithJudge(judge ContradictionJudge) *Service {
 	s.judge = judge
+	return s
+}
+
+// WithEmbedder configura búsqueda híbrida opcional (FTS5 + embeddings BLOB + RRF).
+func (s *Service) WithEmbedder(embedder llm.EmbeddingClient, repo EmbeddingRepo) *Service {
+	s.embedder = embedder
+	s.embedRepo = repo
 	return s
 }
 
@@ -138,7 +148,17 @@ func (s *Service) SaveMemory(ctx context.Context, p store.SaveMemoryParams) (sto
 	if InspectContent(p.Content).Suspect {
 		p.Tags = AppendUniqueTag(p.Tags, TagInjectionSuspect)
 	}
-	return s.memory.SaveMemory(ctx, p)
+	saved, err := s.memory.SaveMemory(ctx, p)
+	if err != nil {
+		return store.Memory{}, err
+	}
+	// Embedding best-effort sobre el contenido YA redactado (nunca rompe SaveMemory).
+	if s.embedder != nil && s.embedder.Enabled() && s.embedRepo != nil {
+		if vec, eErr := s.embedder.Embed(ctx, saved.Content); eErr == nil && len(vec) > 0 {
+			_ = s.embedRepo.UpsertEmbedding(ctx, saved.ID, s.embedder.Model(), vec)
+		}
+	}
+	return saved, nil
 }
 
 // Context devuelve memorias estables (scope='project') y la última nota de
@@ -183,16 +203,28 @@ func (s *Service) Context(ctx context.Context, projectID int64) (ContextBundle, 
 	return ContextBundle{Stable: stable, Dynamic: dynamic}, nil
 }
 
-// Search ejecuta búsqueda FTS5 BM25 y re-rankea combinando relevancia textual
-// con vitalidad viva (REQ-M3).
+// Search ejecuta búsqueda FTS5 BM25 y, si hay EmbeddingClient habilitado,
+// fusiona resultados semánticos mediante Reciprocal Rank Fusion (k=60) × vitalidad.
+// Ante ausencia o fallo del embedder degrada silenciosamente a FTS5 puro.
 func (s *Service) Search(ctx context.Context, q store.MemorySearchQuery) ([]SearchResult, error) {
-	hits, err := s.memory.SearchMemories(ctx, q)
+	ftsHits, err := s.memory.SearchMemories(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	now := s.now().UTC()
-	out := make([]SearchResult, 0, len(hits))
-	for _, h := range hits {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+
+	if s.embedder != nil && s.embedder.Enabled() && s.embedRepo != nil {
+		if hybrid, ok := s.searchHybridRRF(ctx, q, ftsHits, limit, now); ok {
+			return hybrid, nil
+		}
+	}
+
+	out := make([]SearchResult, 0, len(ftsHits))
+	for _, h := range ftsHits {
 		v := ComputeVitality(h.Memory, now, s.decay)
 		h.Memory.Vitality = v
 		score := h.BM25 * (0.2 + 0.8*v)
@@ -210,6 +242,82 @@ func (s *Service) Search(ctx context.Context, q store.MemorySearchQuery) ([]Sear
 		return out[i].Memory.ID > out[j].Memory.ID
 	})
 	return out, nil
+}
+
+func (s *Service) searchHybridRRF(ctx context.Context, q store.MemorySearchQuery, ftsHits []store.MemorySearchHit, limit int, now time.Time) ([]SearchResult, bool) {
+	qVec, err := s.embedder.Embed(ctx, q.Query)
+	if err != nil || len(qVec) == 0 {
+		return nil, false
+	}
+	stored, err := s.embedRepo.ListEmbeddingsByProject(ctx, q.ProjectID, s.embedder.Model(), q.IncludeInvalidated)
+	if err != nil || len(stored) == 0 {
+		return nil, false
+	}
+
+	type vecCandidate struct {
+		id  int64
+		sim float64
+	}
+	vecCands := make([]vecCandidate, 0, len(stored))
+	for _, emb := range stored {
+		sim := CosineSimilarity(qVec, emb.Vector)
+		if sim > minCosineThreshold {
+			vecCands = append(vecCands, vecCandidate{id: emb.MemoryID, sim: sim})
+		}
+	}
+	sort.Slice(vecCands, func(i, j int) bool {
+		if vecCands[i].sim != vecCands[j].sim {
+			return vecCands[i].sim > vecCands[j].sim
+		}
+		return vecCands[i].id > vecCands[j].id
+	})
+
+	ftsIDs := make([]int64, 0, len(ftsHits))
+	byID := make(map[int64]store.Memory, len(ftsHits)+len(vecCands))
+	bm25ByID := make(map[int64]float64, len(ftsHits))
+	for _, h := range ftsHits {
+		ftsIDs = append(ftsIDs, h.Memory.ID)
+		byID[h.Memory.ID] = h.Memory
+		bm25ByID[h.Memory.ID] = h.BM25
+	}
+	vecIDs := make([]int64, 0, len(vecCands))
+	for _, vc := range vecCands {
+		vecIDs = append(vecIDs, vc.id)
+	}
+	if len(vecIDs) == 0 {
+		return nil, false
+	}
+
+	rrfScores := FuseRRF(ftsIDs, vecIDs)
+	out := make([]SearchResult, 0, len(rrfScores))
+	for id, rrfScore := range rrfScores {
+		m, ok := byID[id]
+		if !ok {
+			fetched, fErr := s.memory.MemoryByID(ctx, id)
+			if fErr != nil || (!q.IncludeInvalidated && fetched.InvalidatedAt != nil) {
+				continue
+			}
+			m = fetched
+		}
+		v := ComputeVitality(m, now, s.decay)
+		m.Vitality = v
+		out = append(out, SearchResult{
+			Memory:   m,
+			Score:    rrfScore * (0.2 + 0.8*v),
+			BM25:     bm25ByID[id],
+			Vitality: v,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Memory.ID > out[j].Memory.ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, true
 }
 
 // LatestContext devuelve la última nota fact/session no invalidada del

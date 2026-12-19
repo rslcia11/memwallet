@@ -22,22 +22,26 @@ memwallet connect opencode       # instala shim plugin de OpenCode
 memwallet hooks install          # instala hook SessionEnd de Claude Code
 claude mcp add memwallet -- memwallet mcp-serve
 
-# 4. Sincronizar historial y ver costos reales
+# 4. Sincronizar historial y ver costos reales (totales o diarios estilo ccusage)
 memwallet sync claude
 memwallet sync opencode
 memwallet stats
+memwallet stats --daily --days 14
+
+# 5. Abrir dashboard local embebido (offline, cero CDN)
+# http://127.0.0.1:4141/
 ```
 
 ## Capacidades principales
 
 | Pilar | Qué hace hoy |
 |-------|--------------|
-| **Wallet de costos** | Costo por sesión/proyecto/modelo con tarifas históricas (`pricing.default.yaml`), `cached_tokens`, `cache_write_tokens`, ratio `input:output` y `%` cache hit rate. |
+| **Wallet de costos** | Costo por sesión/proyecto/día (`stats --daily`) con tarifas históricas (`pricing.default.yaml`), `cached_tokens`, `cache_write_tokens`, ratio `input:output`, `%` cache hit rate y normalización de rutas Windows. |
 | **Sprints SCRUM + Burndown** | `sprint start\|status\|close\|report`, auto-asociación de sesiones/memorias, ahorro estimado de caché y retrospectiva automática. |
-| **Decay + FTS5** | Vitalidad Ebbinghaus/ACT-R, promoción de memorias calientes y archivo lógico de frías. Búsqueda `memory search` BM25 × vitalidad insensible a diacríticos. |
-| **Fricción y Lecciones** | `friction analyze --transcript <path> --auto-extract` detecta 4 señales estructurales y guarda episodios (`episodes`). Extractor offline por defecto (`NoopClient`), opt-in OpenAI-compatible vía `MEMWALLET_LLM_*`. |
+| **Decay + Búsqueda Híbrida RRF** | Vitalidad Ebbinghaus/ACT-R, promoción/archivo lógico, FTS5 BM25 × vitalidad y embeddings opcionales `float32` BLOB + coseno + RRF (`k=60`) en Go puro (`MEMWALLET_EMBED_*`, degradando limpio a FTS5). |
+| **Auto-Fricción y Lecciones** | `OnSynced` en `SessionEnd`/`sync claude` + `friction analyze` detectan 4 señales estructurales y guardan episodios resueltos (`score >= 2.0`) con lecciones redactadas (`NoopClient` offline por defecto, opt-in `MEMWALLET_LLM_*`). |
 | **Contradicciones + Equipo** | `memory supersede`, `memory history` (cadena auditable anti-ciclos), y `memory export\|import` sobre `.memwallet/memory.jsonl` con SHA-256 e idempotencia sanitizada. |
-| **Superficies** | CLI completo, Daemon HTTP loopback (`/v1/*`), servidor MCP stdio (5 tools: `remember`, `context`, `memory_list`, `memory_search`, `stats`). |
+| **Superficies** | CLI completo, Daemon HTTP loopback (`/v1/*`), Dashboard Web embebido (`go:embed` en `http://127.0.0.1:4141/`), servidor MCP stdio (5 tools: `remember`, `context`, `memory_list`, `memory_search`, `stats`). |
 
 ## Seguridad y Privacidad
 

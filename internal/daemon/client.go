@@ -373,3 +373,28 @@ func (c *Client) ImportMemories(ctx context.Context, req TeamSyncRequest) (Impor
 	err := c.do(ctx, http.MethodPost, "/v1/memories/import", req, &out)
 	return out, err
 }
+
+// DailyStats implementa GET /v1/stats/daily (Fase 5).
+func (c *Client) DailyStats(ctx context.Context, projectID *int64, days int) (DailyStatsResponse, error) {
+	params := url.Values{}
+	if projectID != nil {
+		params.Set("project_id", strconv.FormatInt(*projectID, 10))
+	}
+	if days > 0 {
+		params.Set("days", strconv.Itoa(days))
+	}
+	path := "/v1/stats/daily"
+	if enc := params.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out DailyStatsResponse
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// ListProjects implementa GET /v1/projects (Fase 5).
+func (c *Client) ListProjects(ctx context.Context) (ListProjectsResponse, error) {
+	var out ListProjectsResponse
+	err := c.do(ctx, http.MethodGet, "/v1/projects", nil, &out)
+	return out, err
+}

@@ -46,13 +46,30 @@ func (r *SessionRepo) CreateSession(ctx context.Context, p CreateSessionParams) 
 	}
 	now := time.Now().UTC()
 
-	var projectID int64
-	err := r.db.QueryRowContext(ctx, `
-		INSERT INTO projects (name, root_path, created_at) VALUES (?, ?, ?)
-		ON CONFLICT(root_path) DO UPDATE SET name = excluded.name
-		RETURNING id`, p.ProjectName, p.RootPath, encodeTime(now)).Scan(&projectID)
-	if err != nil {
-		return Session{}, fmt.Errorf("store: upsert proyecto %q: %w", p.RootPath, err)
+	normRoot := NormalizeRootPath(p.RootPath)
+	var (
+		projectID int64
+		err       error
+	)
+	if IsWindowsPath(normRoot) {
+		err = r.db.QueryRowContext(ctx,
+			`SELECT id FROM projects WHERE LOWER(REPLACE(root_path, '/', '\')) = LOWER(?) ORDER BY id ASC LIMIT 1`,
+			normRoot,
+		).Scan(&projectID)
+		if err == nil {
+			_, _ = r.db.ExecContext(ctx, `UPDATE projects SET name = ? WHERE id = ?`, p.ProjectName, projectID)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return Session{}, fmt.Errorf("store: buscar proyecto windows %q: %w", normRoot, err)
+		}
+	}
+	if projectID == 0 {
+		err = r.db.QueryRowContext(ctx, `
+			INSERT INTO projects (name, root_path, created_at) VALUES (?, ?, ?)
+			ON CONFLICT(root_path) DO UPDATE SET name = excluded.name
+			RETURNING id`, p.ProjectName, normRoot, encodeTime(now)).Scan(&projectID)
+		if err != nil {
+			return Session{}, fmt.Errorf("store: upsert proyecto %q: %w", normRoot, err)
+		}
 	}
 
 	sprintID := p.SprintID

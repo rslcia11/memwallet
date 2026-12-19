@@ -15,6 +15,7 @@ import (
 
 	"memwallet/internal/buildinfo"
 	"memwallet/internal/claude"
+	"memwallet/internal/daemon/webui"
 	"memwallet/internal/extractor"
 	"memwallet/internal/friction"
 	"memwallet/internal/llm"
@@ -57,6 +58,9 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /v1/memories/{id}/history", s.handleMemoryHistory)
 	m.HandleFunc("POST /v1/memories/export", s.handleExportMemories)
 	m.HandleFunc("POST /v1/memories/import", s.handleImportMemories)
+	m.HandleFunc("GET /v1/stats/daily", s.handleDailyStats)
+	m.HandleFunc("GET /v1/projects", s.handleListProjects)
+	m.HandleFunc("GET /{$}", s.handleWebUI)
 }
 
 // --- DTOs del contrato (design §3, addendum Q1) ----------------------------
@@ -1640,4 +1644,118 @@ func memoryToView(m store.Memory) MemoryView {
 		CreatedAt:     m.CreatedAt,
 		InvalidatedAt: m.InvalidatedAt,
 	}
+}
+
+// --- DTOs y handlers de Fase 5 (v1.1): Daily Stats, Projects & Web UI (ADR-0022) ---
+
+// DailyStatView proyecta un día UTC agregado en GET /v1/stats/daily.
+type DailyStatView struct {
+	Date             string  `json:"date"`
+	Requests         int64   `json:"requests"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CachedTokens     int64   `json:"cached_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	CostUSD          float64 `json:"cost_usd"`
+	CacheHitRate     float64 `json:"cache_hit_rate"`
+	IORatio          float64 `json:"io_ratio"`
+}
+
+// DailyStatsResponse es la respuesta 200 de GET /v1/stats/daily.
+type DailyStatsResponse struct {
+	Days      []DailyStatView `json:"days"`
+	TotalDays int             `json:"total_days"`
+}
+
+// ListProjectsResponse es la respuesta 200 de GET /v1/projects.
+type ListProjectsResponse struct {
+	Projects []ProjectResponse `json:"projects"`
+	Total    int               `json:"total"`
+}
+
+func (s *Server) handleDailyStats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var dq store.DailyStatsQuery
+	if rawPID := q.Get("project_id"); rawPID != "" {
+		id, err := strconv.ParseInt(rawPID, 10, 64)
+		if err != nil || id <= 0 {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "project_id inválido: %q", rawPID)
+			return
+		}
+		if _, err := s.deps.Projects.ProjectByID(r.Context(), id); err != nil {
+			writeError(w, err)
+			return
+		}
+		dq.ProjectID = &id
+	}
+	if rawDays := q.Get("days"); rawDays != "" {
+		n, err := strconv.Atoi(rawDays)
+		if err != nil || n <= 0 {
+			writeErrorf(w, http.StatusBadRequest, "bad_request", "days inválido: %q", rawDays)
+			return
+		}
+		dq.Days = n
+	}
+	from, to, err := ParseStatsRange(q.Get("from"), q.Get("to"))
+	if err != nil {
+		writeErrorf(w, http.StatusBadRequest, "bad_request", "%v", err)
+		return
+	}
+	dq.From, dq.To = from, to
+
+	rows, err := s.deps.Stats.DailyStats(r.Context(), dq)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	days := make([]DailyStatView, 0, len(rows))
+	for _, d := range rows {
+		days = append(days, DailyStatView{
+			Date:             d.Date,
+			Requests:         d.Requests,
+			InputTokens:      d.InputTokens,
+			OutputTokens:     d.OutputTokens,
+			CachedTokens:     d.CachedTokens,
+			CacheWriteTokens: d.CacheWriteTokens,
+			CostUSD:          round6(d.CostUSD),
+			CacheHitRate:     d.CacheHitRate,
+			IORatio:          round6(d.IORatio),
+		})
+	}
+	writeJSON(w, http.StatusOK, DailyStatsResponse{
+		Days:      days,
+		TotalDays: len(days),
+	})
+}
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.deps.Projects.ListProjects(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	projects := make([]ProjectResponse, 0, len(rows))
+	for _, p := range rows {
+		projects = append(projects, ProjectResponse{
+			ID:        p.ID,
+			Name:      p.Name,
+			RootPath:  p.RootPath,
+			CreatedAt: p.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, ListProjectsResponse{
+		Projects: projects,
+		Total:    len(projects),
+	})
+}
+
+const dashboardCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+
+func (s *Server) handleWebUI(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", dashboardCSP)
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(webui.IndexHTML)
 }

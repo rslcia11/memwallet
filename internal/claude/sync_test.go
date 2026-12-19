@@ -379,4 +379,52 @@ func TestSyncSessionRequisitos(t *testing.T) {
 			t.Errorf("cerradas = %d, want 0", len(sessions.closed))
 		}
 	})
+
+	t.Run("OnSynced recibe metadata y es fail-soft ante error o panic", func(t *testing.T) {
+		path := writeTranscript(t, "sess-hook.jsonl", []string{
+			assistantLine("claude-opus-4-8", 100, 0, 0, 20, "req-1", "msg-1"),
+		})
+		var got infoHookCapture
+		sessions := &fakeSessionRepo{closedID: 42}
+		requests := &fakeRequestRepo{}
+		syncer := NewSyncer(SyncDeps{
+			Sessions: sessions,
+			Requests: requests,
+			Pricer:   &fakePricer{},
+			OnSynced: func(_ context.Context, info SyncedSessionInfo) error {
+				got.called++
+				got.info = info
+				return fmt.Errorf("boom")
+			},
+		})
+		if err := syncer.SyncSession(ctx, SyncParams{
+			SessionID: "sess-hook", TranscriptPath: path, Cwd: "/repo/demo",
+		}); err != nil {
+			t.Fatalf("SyncSession debe ser fail-soft ante error en OnSynced: %v", err)
+		}
+		if got.called != 1 || got.info.TranscriptPath != path || got.info.ProjectName != "demo" {
+			t.Fatalf("OnSynced info inesperada: %+v", got)
+		}
+
+		// También ante panic.
+		sessions2 := &fakeSessionRepo{closedID: 43}
+		syncerPanic := NewSyncer(SyncDeps{
+			Sessions: sessions2,
+			Requests: &fakeRequestRepo{},
+			Pricer:   &fakePricer{},
+			OnSynced: func(context.Context, SyncedSessionInfo) error {
+				panic("unexpected panic")
+			},
+		})
+		if err := syncerPanic.SyncSession(ctx, SyncParams{
+			SessionID: "sess-panic", TranscriptPath: path, Cwd: "/repo/demo",
+		}); err != nil {
+			t.Fatalf("SyncSession debe recuperar panic en OnSynced: %v", err)
+		}
+	})
+}
+
+type infoHookCapture struct {
+	called int
+	info   SyncedSessionInfo
 }

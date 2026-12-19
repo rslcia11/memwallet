@@ -1098,3 +1098,89 @@ func TestCmdVersionDoctorAndBench(t *testing.T) {
 		t.Fatalf("bench --from-db caído: code=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestCmdStatsDailyAndAutoFrictionHook(t *testing.T) {
+	c := setupDaemonCLI(t)
+	ctx := context.Background()
+
+	sess := mustCreateSessionCLI(t, c, daemon.CreateSessionRequest{
+		ProjectName: "live-proj", RootPath: `c:/repo/live-proj/`, Agent: "claude-code", Model: "kimi-k3",
+	})
+	if _, err := c.AddRequest(ctx, sess.SessionID, daemon.AddRequestRequest{
+		InputTokens: 30_000, OutputTokens: 1_000, CachedTokens: 25_000,
+	}); err != nil {
+		t.Fatalf("AddRequest: %v", err)
+	}
+
+	code, stdout, stderr := runCLI(t, c, "stats", "--daily", "--days", "7")
+	if code != exitOK || !strings.Contains(stdout, "FECHA") || !strings.Contains(stdout, "total (1 días)") {
+		t.Fatalf("stats --daily: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Probar buildAutoFrictionHook sobre store temp real.
+	st, err := store.Open(filepath.Join(t.TempDir(), "hook.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	proj, err := store.NewProjectRepo(st.DB()).UpsertProject(ctx, "live-proj", `C:\repo\live-proj`)
+	if err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	epRepo := store.NewEpisodeRepo(st.DB())
+	extSvc := extractor.New(llm.NoopClient{})
+	memSvc := memory.New(memory.RedactorFunc(redact.Redact), store.NewMemoryRepo(st.DB()), store.NewSessionRepo(st.DB()))
+	hook := buildAutoFrictionHook(epRepo, extSvc, memSvc, log.New(io.Discard, "", 0))
+
+	const fakeSecret = "sk-ant-abcdefghijklmnopqrstuvwxyz123456"
+	resolvedTrace := filepath.Join(t.TempDir(), "resolved.jsonl")
+	jsonl := strings.Join([]string{
+		`{"message":{"content":[{"type":"tool_use","id":"1","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"1","is_error":true,"content":"auth fail ` + fakeSecret + `"}]}}`,
+		`{"message":{"content":[{"type":"tool_use","id":"2","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"2","is_error":true,"content":"auth fail ` + fakeSecret + `"}]}}`,
+		`{"message":{"content":[{"type":"tool_use","id":"3","name":"Edit","input":{"file_path":"a.go"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"3","is_error":false,"content":"ok"}]}}`,
+		`{"message":{"content":[{"type":"tool_use","id":"4","name":"Bash","input":{"command":"go test"}}]}}`,
+		`{"message":{"content":[{"type":"tool_result","tool_use_id":"4","is_error":false,"content":"PASS"}]}}`,
+	}, "\n")
+	if err := os.WriteFile(resolvedTrace, []byte(jsonl), 0o644); err != nil {
+		t.Fatalf("WriteFile resolved: %v", err)
+	}
+	hookSess, err := store.NewSessionRepo(st.DB()).CreateSession(ctx, store.CreateSessionParams{
+		ProjectName: "live-proj", RootPath: proj.RootPath, Agent: "claude-code", Model: "kimi-k3",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession hook: %v", err)
+	}
+	if err := hook(ctx, claude.SyncedSessionInfo{
+		SessionID: hookSess.ID, ProjectID: proj.ID, ProjectName: "live-proj", Cwd: proj.RootPath, TranscriptPath: resolvedTrace,
+	}); err != nil {
+		t.Fatalf("hook(resolved): %v", err)
+	}
+	eps, err := epRepo.ListEpisodes(ctx, proj.ID, 10)
+	if err != nil || len(eps) != 1 || !eps[0].Resolved {
+		t.Fatalf("esperaba 1 episodio resuelto, got (%+v, %v)", eps, err)
+	}
+	mems, err := memSvc.ProjectMemories(ctx, proj.ID, false)
+	if err != nil || len(mems) != 1 || strings.Contains(mems[0].Content, fakeSecret) {
+		t.Fatalf("esperaba 1 lección redactada, got (%+v, %v)", mems, err)
+	}
+
+	// Traza limpia → cero episodios adicionales.
+	cleanTrace := filepath.Join(t.TempDir(), "clean.jsonl")
+	if err := os.WriteFile(cleanTrace, []byte(`{"message":{"content":[{"type":"tool_use","id":"1","name":"Read","input":{"file_path":"a.go"}}]}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile clean: %v", err)
+	}
+	if err := hook(ctx, claude.SyncedSessionInfo{
+		SessionID: hookSess.ID, ProjectID: proj.ID, ProjectName: "live-proj", Cwd: proj.RootPath, TranscriptPath: cleanTrace,
+	}); err != nil {
+		t.Fatalf("hook(clean): %v", err)
+	}
+	if epsAfter, _ := epRepo.ListEpisodes(ctx, proj.ID, 10); len(epsAfter) != 1 {
+		t.Fatalf("traza limpia no debía crear episodios: %+v", epsAfter)
+	}
+}

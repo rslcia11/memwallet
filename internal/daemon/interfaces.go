@@ -52,12 +52,14 @@ type ProjectRepo interface {
 	ProjectByRootPath(ctx context.Context, rootPath string) (store.Project, error)
 	ProjectByName(ctx context.Context, name string) (store.Project, error)
 	UpsertProject(ctx context.Context, name, rootPath string) (store.Project, error)
+	ListProjects(ctx context.Context) ([]store.Project, error)
 }
 
 // StatsRepo son las operaciones de stats que consume el daemon (RF-11).
 // Las implementa *store.StatsRepo.
 type StatsRepo interface {
 	Stats(ctx context.Context, q store.StatsQuery) (store.Stats, error)
+	DailyStats(ctx context.Context, q store.DailyStatsQuery) ([]store.DailyStat, error)
 }
 
 // Store es la vista mínima del store que usa el daemon (design §4):

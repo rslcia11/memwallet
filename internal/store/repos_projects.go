@@ -36,10 +36,15 @@ func (r *ProjectRepo) ProjectByID(ctx context.Context, id int64) (Project, error
 // es UNIQUE en el esquema (0001_init) — la resolución es no ambigua.
 // Errores: ErrInvalid (root_path vacío), ErrNotFound (no existe).
 func (r *ProjectRepo) ProjectByRootPath(ctx context.Context, rootPath string) (Project, error) {
-	if rootPath == "" {
+	norm := NormalizeRootPath(rootPath)
+	if norm == "" {
 		return Project{}, fmt.Errorf("%w: root_path vacío", ErrInvalid)
 	}
-	return r.projectWhere(ctx, "root_path = ?", rootPath)
+	p, err := r.projectWhere(ctx, "root_path = ?", norm)
+	if errors.Is(err, ErrNotFound) && IsWindowsPath(norm) {
+		return r.projectWhere(ctx, "LOWER(REPLACE(root_path, '/', '\\')) = LOWER(?) ORDER BY id ASC LIMIT 1", norm)
+	}
+	return p, err
 }
 
 // ProjectByName devuelve el proyecto con name exacto. projects.name NO
@@ -64,23 +69,62 @@ func (r *ProjectRepo) ProjectByName(ctx context.Context, name string) (Project, 
 // el CLI pasa root_path=cwd; sin esto una nota anterior a la primera
 // sesión no tendría proyecto al cual attacharse).
 func (r *ProjectRepo) UpsertProject(ctx context.Context, name, rootPath string) (Project, error) {
-	if name == "" || rootPath == "" {
+	norm := NormalizeRootPath(rootPath)
+	if name == "" || norm == "" {
 		return Project{}, fmt.Errorf("%w: name/root_path son requeridos", ErrInvalid)
+	}
+	if IsWindowsPath(norm) {
+		existing, err := r.projectWhere(ctx, "LOWER(REPLACE(root_path, '/', '\\')) = LOWER(?) ORDER BY id ASC LIMIT 1", norm)
+		if err == nil {
+			if existing.Name != name {
+				if _, uErr := r.db.ExecContext(ctx, `UPDATE projects SET name = ? WHERE id = ?`, name, existing.ID); uErr != nil {
+					return Project{}, fmt.Errorf("store: actualizar nombre proyecto %d: %w", existing.ID, uErr)
+				}
+				existing.Name = name
+			}
+			return existing, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return Project{}, err
+		}
 	}
 	var p Project
 	var created string
 	err := r.db.QueryRowContext(ctx, `
 		INSERT INTO projects (name, root_path, created_at) VALUES (?, ?, ?)
 		ON CONFLICT(root_path) DO UPDATE SET name = excluded.name
-		RETURNING id, name, root_path, created_at`, name, rootPath, encodeTime(time.Now().UTC()),
+		RETURNING id, name, root_path, created_at`, name, norm, encodeTime(time.Now().UTC()),
 	).Scan(&p.ID, &p.Name, &p.RootPath, &created)
 	if err != nil {
-		return Project{}, fmt.Errorf("store: upsert proyecto %q: %w", rootPath, err)
+		return Project{}, fmt.Errorf("store: upsert proyecto %q: %w", norm, err)
 	}
 	if p.CreatedAt, err = decodeTime(created); err != nil {
 		return Project{}, err
 	}
 	return p, nil
+}
+
+// ListProjects devuelve todos los proyectos registrados ordenados por ID ascendente.
+func (r *ProjectRepo) ListProjects(ctx context.Context) ([]Project, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id, name, root_path, created_at FROM projects ORDER BY id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list projects: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Project
+	for rows.Next() {
+		var p Project
+		var created string
+		if err := rows.Scan(&p.ID, &p.Name, &p.RootPath, &created); err != nil {
+			return nil, fmt.Errorf("store: scan project: %w", err)
+		}
+		if p.CreatedAt, err = decodeTime(created); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // projectWhere ejecuta la consulta base de proyectos con el WHERE dado.

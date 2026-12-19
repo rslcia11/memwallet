@@ -201,6 +201,27 @@ type ProjectStat struct {
 	CostUSD   float64
 }
 
+// DailyStat resume el uso y costo agregado de un día UTC (estilo ccusage).
+type DailyStat struct {
+	Date             string
+	Requests         int64
+	InputTokens      int64
+	OutputTokens     int64
+	CachedTokens     int64
+	CacheWriteTokens int64
+	CostUSD          float64
+	CacheHitRate     float64
+	IORatio          float64
+}
+
+// DailyStatsQuery filtra el agregado diario por proyecto, rango o últimos N días.
+type DailyStatsQuery struct {
+	ProjectID *int64
+	From      *time.Time
+	To        *time.Time
+	Days      int
+}
+
 // MemoryList es el resultado paginado de ListMemories: la página + el total
 // de filas que matchean el filtro (necesario para el response /v1/memories
 // con campo total).

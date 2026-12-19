@@ -52,14 +52,24 @@ type Pricer interface {
 	Price(modelID string, usage wallet.Usage) (wallet.Cost, error)
 }
 
+// SyncedSessionInfo entrega metadata de la sesión recién sincronizada al hook OnSynced.
+type SyncedSessionInfo struct {
+	SessionID      int64
+	ProjectID      int64
+	ProjectName    string
+	Cwd            string
+	TranscriptPath string
+}
+
 // SyncDeps son las dependencias del syncer (composición root en cmd/).
-// MaxLines 0 → DefaultMaxLines.
+// MaxLines 0 → DefaultMaxLines. OnSynced es opcional (auto-captura de fricción, ADR-0022).
 type SyncDeps struct {
 	Sessions SessionRepo
 	Requests RequestRepo
 	Pricer   Pricer
 	Logger   *log.Logger
 	MaxLines int
+	OnSynced func(ctx context.Context, info SyncedSessionInfo) error
 }
 
 // SyncParams es la entrada de una sincronización: lo que CC manda en el
@@ -77,6 +87,7 @@ type Syncer struct {
 	pricer   Pricer
 	logger   *log.Logger
 	maxLines int
+	onSynced func(ctx context.Context, info SyncedSessionInfo) error
 }
 
 // NewSyncer construye un Syncer con sus dependencias.
@@ -91,6 +102,7 @@ func NewSyncer(deps SyncDeps) *Syncer {
 		pricer:   deps.Pricer,
 		logger:   deps.Logger,
 		maxLines: maxLines,
+		onSynced: deps.OnSynced,
 	}
 }
 
@@ -180,7 +192,28 @@ func (s *Syncer) SyncSession(ctx context.Context, p SyncParams) error {
 		return nil
 	}
 	s.logf("sesión %s: sincronizada y cerrada (id=%d)", p.SessionID, sess.ID)
+	s.runOnSynced(syncCtx, p.SessionID, SyncedSessionInfo{
+		SessionID:      sess.ID,
+		ProjectID:      sess.ProjectID,
+		ProjectName:    filepath.Base(p.Cwd),
+		Cwd:            p.Cwd,
+		TranscriptPath: p.TranscriptPath,
+	})
 	return nil
+}
+
+func (s *Syncer) runOnSynced(ctx context.Context, extID string, info SyncedSessionInfo) {
+	if s.onSynced == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			s.logf("sesión %s: onSynced panic (fail-soft): %v", extID, r)
+		}
+	}()
+	if err := s.onSynced(ctx, info); err != nil {
+		s.logf("sesión %s: onSynced error (fail-soft): %v", extID, err)
+	}
 }
 
 // addTurn normaliza, precio y registra UN turno (REQ-14.2). Nunca rompe el

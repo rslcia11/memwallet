@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // StatsRepo implementa Stats (RF-11).
@@ -120,4 +121,48 @@ func statsWhere(q StatsQuery) (string, []any) {
 		return "", args
 	}
 	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// DailyStats devuelve el agregado diario UTC estilo ccusage ordenado por fecha ascendente.
+func (r *StatsRepo) DailyStats(ctx context.Context, q DailyStatsQuery) ([]DailyStat, error) {
+	sq := StatsQuery{ProjectID: q.ProjectID, From: q.From, To: q.To}
+	if q.Days > 0 && sq.From == nil {
+		now := time.Now().UTC()
+		start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(q.Days - 1))
+		sq.From = &start
+	}
+	where, args := statsWhere(sq)
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT substr(r.ts, 1, 10) AS day,
+		       COUNT(r.id),
+		       COALESCE(SUM(r.input_tokens), 0),
+		       COALESCE(SUM(r.output_tokens), 0),
+		       COALESCE(SUM(r.cached_tokens), 0),
+		       COALESCE(SUM(r.cache_write_tokens), 0),
+		       COALESCE(SUM(r.cost_usd), 0),
+		       COALESCE(AVG(r.cache_hit), 0)
+		FROM requests r
+		JOIN sessions s ON s.id = r.session_id`+where+`
+		GROUP BY day
+		ORDER BY day ASC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: daily stats: %w", err)
+	}
+	defer rows.Close()
+
+	var out []DailyStat
+	for rows.Next() {
+		var ds DailyStat
+		if err := rows.Scan(
+			&ds.Date, &ds.Requests, &ds.InputTokens, &ds.OutputTokens,
+			&ds.CachedTokens, &ds.CacheWriteTokens, &ds.CostUSD, &ds.CacheHitRate,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan daily stat: %w", err)
+		}
+		if ds.OutputTokens > 0 {
+			ds.IORatio = float64(ds.InputTokens) / float64(ds.OutputTokens)
+		}
+		out = append(out, ds)
+	}
+	return out, rows.Err()
 }

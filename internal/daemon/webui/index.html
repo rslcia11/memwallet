@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>memwallet — Dashboard Local</title>
+<style>
+:root{
+  --bg:#0b0f17;--panel:#121826;--panel2:#182132;--border:#243047;
+  --text:#e6edf7;--muted:#8fa0bd;--accent:#4f8cff;--ok:#22c55e;
+  --warn:#f59e0b;--danger:#ef4444;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+.wrap{max-width:1280px;margin:0 auto;padding:20px}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding-bottom:16px;border-bottom:1px solid var(--border);margin-bottom:20px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#4f8cff,#22c55e);display:flex;align-items:center;justify-content:center;font-weight:800;color:#06101f;font-size:15px}
+.title{font-size:20px;font-weight:700;letter-spacing:-0.02em}
+.pill{font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--panel);color:var(--muted);font-family:var(--mono)}
+.pill.ok{color:#86efac;border-color:#166534;background:#052e16}
+.pill.warn{color:#fde68a;border-color:#92400e;background:#451a03}
+.pill.danger{color:#fca5a5;border-color:#991b1b;background:#450a0a}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+select,input,button{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 12px;font-size:13px;outline:none}
+select:focus,input:focus{border-color:var(--accent)}
+button{cursor:pointer;font-weight:600}
+button:hover{background:var(--panel2)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#06101f}
+.grid-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:20px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
+.kpi-label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:6px}
+.kpi-val{font-size:26px;font-weight:700;font-family:var(--mono)}
+.kpi-sub{font-size:12px;color:var(--muted);margin-top:6px;display:flex;align-items:center;gap:6px}
+.grid-main{display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-bottom:20px}
+.grid-bottom{display:grid;grid-template-columns:1.25fr 1fr;gap:14px}
+@media(max-width:960px){.grid-main,.grid-bottom{grid-template-columns:1fr}}
+h2{margin:0 0 12px 0;font-size:14px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted)}
+.chart-box{width:100%;height:230px;display:flex;align-items:center;justify-content:center}
+svg.chart{width:100%;height:100%;overflow:visible}
+.bar{fill:var(--accent);opacity:0.85;transition:opacity .15s}
+.bar:hover{opacity:1;fill:#7aa8ff}
+.list{display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto}
+.item{background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:10px 12px}
+.item-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;margin-bottom:4px;font-size:11px;color:var(--muted);font-family:var(--mono)}
+.item-body{font-size:13px;white-space:pre-wrap;word-break:break-word}
+.search-row{display:flex;gap:8px;margin-bottom:10px}
+.search-row input{flex:1}
+.empty{color:var(--muted);font-size:13px;padding:16px 0;text-align:center}
+.row{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px}
+.row:last-child{border-bottom:none}
+.mono{font-family:var(--mono)}
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.65);display:none;align-items:center;justify-content:center;padding:20px;z-index:50}
+.backdrop.open{display:flex}
+.modal{background:var(--panel);border:1px solid var(--border);border-radius:12px;max-width:680px;width:100%;max-height:80vh;overflow:auto;padding:20px}
+.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+footer{margin-top:20px;font-size:12px;color:var(--muted);text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">MW</div>
+      <div>
+        <div class="title">memwallet</div>
+        <div class="kpi-sub" style="margin:0">Local-first Token Economy &amp; Agent Memory</div>
+      </div>
+      <span id="healthPill" class="pill">conectando...</span>
+    </div>
+    <div class="controls">
+      <select id="projectSelect" aria-label="Proyecto">
+        <option value="">Todos los proyectos</option>
+      </select>
+      <select id="daysSelect" aria-label="Rango de días">
+        <option value="7">7 días</option>
+        <option value="14" selected>14 días</option>
+        <option value="30">30 días</option>
+      </select>
+      <button id="refreshBtn" class="primary" type="button">Actualizar</button>
+    </div>
+  </header>
+
+  <section class="grid-kpi">
+    <div class="card">
+      <div class="kpi-label">Costo equivalente</div>
+      <div id="kpiCost" class="kpi-val">$0.00</div>
+      <div class="kpi-sub"><span id="kpiTokens" class="mono">0 in / 0 out</span></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Requests</div>
+      <div id="kpiReqs" class="kpi-val">0</div>
+      <div class="kpi-sub"><span id="kpiCached" class="mono">0 cached</span></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Cache Hit Rate</div>
+      <div id="kpiCache" class="kpi-val">0.0%</div>
+      <div class="kpi-sub"><span id="kpiCacheBadge" class="pill">meta &gt;80%</span></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Ratio Input:Output</div>
+      <div id="kpiRatio" class="kpi-val">0.0:1</div>
+      <div class="kpi-sub"><span id="kpiRatioBadge" class="pill">meta &lt;40:1</span></div>
+    </div>
+  </section>
+
+  <section class="grid-main">
+    <div class="card">
+      <h2>Gasto diario (USD)</h2>
+      <div id="chartBox" class="chart-box"><div class="empty">Cargando serie diaria...</div></div>
+    </div>
+    <div class="card">
+      <h2>Sprint activo</h2>
+      <div id="sprintBox"><div class="empty">Seleccioná un proyecto para ver su sprint.</div></div>
+    </div>
+  </section>
+
+  <section class="grid-bottom">
+    <div class="card">
+      <h2>Cerebro de Memorias (FTS5 / Híbrido RRF)</h2>
+      <form id="searchForm" class="search-row">
+        <input id="searchInput" type="search" placeholder="Buscar memorias (enter para filtrar)...">
+        <button type="submit">Buscar</button>
+      </form>
+      <div id="memList" class="list"><div class="empty">Cargando memorias...</div></div>
+    </div>
+    <div class="card">
+      <h2>Episodios de fricción</h2>
+      <div id="epList" class="list"><div class="empty">Seleccioná un proyecto para ver episodios.</div></div>
+    </div>
+  </section>
+
+  <footer>memwallet loopback dashboard — 100% local, cero CDN, cero telemetría</footer>
+</div>
+
+<div id="historyModal" class="backdrop" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="historyTitle" style="margin:0">Linaje de memoria</h2>
+      <button id="closeModal" type="button">Cerrar</button>
+    </div>
+    <div id="historyBody" class="list"></div>
+  </div>
+</div>
+
+<script>
+(function(){
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const state = { projects: [], projectId: "", rootPath: "", days: 14 };
+
+  const el = (id) => document.getElementById(id);
+  const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+  const make = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  };
+  const svgEl = (tag, attrs) => {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    return n;
+  };
+  const fmtUSD = (v) => "$" + Number(v || 0).toFixed(2);
+  const fmtNum = (v) => Number(v || 0).toLocaleString("en-US");
+
+  async function api(path) {
+    const r = await fetch(path, { headers: { "Accept": "application/json" } });
+    if (!r.ok) {
+      const err = new Error("HTTP " + r.status);
+      err.status = r.status;
+      throw err;
+    }
+    return r.json();
+  }
+
+  async function loadHealth() {
+    const pill = el("healthPill");
+    try {
+      const h = await api("/v1/health");
+      pill.className = "pill ok";
+      pill.textContent = "v" + h.version + " · db " + h.db;
+    } catch {
+      pill.className = "pill danger";
+      pill.textContent = "daemon offline";
+    }
+  }
+
+  async function loadProjects() {
+    const sel = el("projectSelect");
+    const prev = state.projectId;
+    try {
+      const res = await api("/v1/projects");
+      state.projects = res.projects || [];
+      clear(sel);
+      sel.appendChild(make("option", "", "Todos los proyectos")).value = "";
+      for (const p of state.projects) {
+        const opt = make("option", "", p.name + " (#" + p.id + ")");
+        opt.value = String(p.id);
+        sel.appendChild(opt);
+      }
+      sel.value = prev;
+    } catch {
+      state.projects = [];
+    }
+  }
+
+  async function loadStats() {
+    const qs = state.projectId ? "?project_id=" + encodeURIComponent(state.projectId) : "";
+    try {
+      const st = await api("/v1/stats" + qs);
+      const t = st.totals || {};
+      const hitPct = (Number(st.cache_hit_rate || 0) * 100);
+      const ratio = t.output_tokens > 0 ? (t.input_tokens / t.output_tokens) : 0;
+
+      el("kpiCost").textContent = fmtUSD(t.cost_usd);
+      el("kpiTokens").textContent = fmtNum(t.input_tokens) + " in / " + fmtNum(t.output_tokens) + " out";
+      el("kpiReqs").textContent = fmtNum(t.requests);
+      el("kpiCached").textContent = fmtNum(t.cached_tokens) + " cached";
+      el("kpiCache").textContent = hitPct.toFixed(1) + "%";
+      el("kpiRatio").textContent = ratio.toFixed(1) + ":1";
+
+      const cb = el("kpiCacheBadge");
+      cb.className = "pill " + (hitPct >= 80 ? "ok" : "warn");
+      cb.textContent = hitPct >= 80 ? "meta >80% OK" : "meta >80%";
+
+      const rb = el("kpiRatioBadge");
+      rb.className = "pill " + (ratio === 0 || ratio < 40 ? "ok" : "danger");
+      rb.textContent = ratio < 40 ? "meta <40:1 OK" : "alerta >=40:1";
+    } catch {
+      el("kpiCost").textContent = "—";
+    }
+  }
+
+  function renderChart(days) {
+    const box = el("chartBox");
+    clear(box);
+    if (!days || days.length === 0) {
+      box.appendChild(make("div", "empty", "Sin requests en el rango seleccionado."));
+      return;
+    }
+    const W = 680, H = 200, padL = 52, padR = 12, padT = 16, padB = 30;
+    const innerW = W - padL - padR, innerH = H - padT - padB;
+    const maxCost = Math.max(...days.map((d) => Number(d.cost_usd || 0)), 0.01);
+    const step = innerW / days.length;
+    const barW = Math.max(8, Math.min(36, step * 0.68));
+
+    const svg = svgEl("svg", { class: "chart", viewBox: "0 0 " + W + " " + H });
+    for (let i = 0; i <= 2; i++) {
+      const y = padT + (innerH * i) / 2;
+      svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: y, y2: y, stroke: "#243047", "stroke-width": 1 }));
+      const lbl = svgEl("text", { x: padL - 6, y: y + 4, fill: "#8fa0bd", "font-size": 10, "text-anchor": "end", "font-family": "monospace" });
+      lbl.textContent = "$" + (maxCost * (1 - i / 2)).toFixed(2);
+      svg.appendChild(lbl);
+    }
+    days.forEach((d, idx) => {
+      const val = Number(d.cost_usd || 0);
+      const h = Math.max(2, (val / maxCost) * innerH);
+      const x = padL + idx * step + (step - barW) / 2;
+      const y = padT + innerH - h;
+      const rect = svgEl("rect", { class: "bar", x, y, width: barW, height: h, rx: 4 });
+      const title = svgEl("title");
+      title.textContent = d.date + ": " + fmtUSD(val) + " · " + fmtNum(d.requests) + " req · ratio " + Number(d.io_ratio || 0).toFixed(1) + ":1";
+      rect.appendChild(title);
+      svg.appendChild(rect);
+      if (days.length <= 16 || idx % 2 === 0 || idx === days.length - 1) {
+        const xl = svgEl("text", { x: x + barW / 2, y: H - 10, fill: "#8fa0bd", "font-size": 10, "text-anchor": "middle", "font-family": "monospace" });
+        xl.textContent = String(d.date || "").slice(5);
+        svg.appendChild(xl);
+      }
+    });
+    box.appendChild(svg);
+  }
+
+  async function loadDaily() {
+    const params = new URLSearchParams({ days: String(state.days) });
+    if (state.projectId) params.set("project_id", state.projectId);
+    try {
+      const res = await api("/v1/stats/daily?" + params.toString());
+      renderChart(res.days || []);
+    } catch {
+      renderChart([]);
+    }
+  }
+
+  async function loadSprint() {
+    const box = el("sprintBox");
+    clear(box);
+    if (!state.rootPath) {
+      box.appendChild(make("div", "empty", "Seleccioná un proyecto para ver su sprint activo."));
+      return;
+    }
+    try {
+      const sp = await api("/v1/sprints/active?root_path=" + encodeURIComponent(state.rootPath));
+      const rep = await api("/v1/sprints/" + sp.id + "/report");
+      const addRow = (k, v) => {
+        const r = make("div", "row");
+        r.appendChild(make("span", "", k));
+        r.appendChild(make("span", "mono", v));
+        box.appendChild(r);
+      };
+      const goal = make("div", "item-body", "#" + sp.id + " · " + sp.goal);
+      goal.style.fontWeight = "600";
+      goal.style.marginBottom = "10px";
+      box.appendChild(goal);
+      addRow("Costo", fmtUSD(rep.cost_usd));
+      addRow("Ahorro caché", fmtUSD(rep.estimated_cache_savings_usd));
+      addRow("Ratio I/O", Number(rep.input_output_ratio || 0).toFixed(1) + ":1");
+      addRow("Cache hit", (Number(rep.cache_hit_rate || 0) * 100).toFixed(1) + "%");
+      addRow("Memorias activas", String(rep.active_memories_count || 0));
+    } catch (e) {
+      const msg = e && e.status === 404 ? "Sin sprint activo para este proyecto." : "No se pudo consultar el sprint.";
+      box.appendChild(make("div", "empty", msg));
+    }
+  }
+
+  async function openHistory(id) {
+    const modal = el("historyModal");
+    const body = el("historyBody");
+    el("historyTitle").textContent = "Linaje de memoria #" + id;
+    clear(body);
+    body.appendChild(make("div", "empty", "Cargando historial..."));
+    modal.classList.add("open");
+    try {
+      const res = await api("/v1/memories/" + id + "/history");
+      clear(body);
+      for (const h of res.history || []) {
+        const card = make("div", "item");
+        const head = make("div", "item-head");
+        head.appendChild(make("span", "", "#" + h.id + " · " + h.type + "/" + h.scope));
+        const stText = h.invalidated_at ? (h.invalidated_by ? "invalidada → #" + h.invalidated_by : "invalidada") : "activa";
+        head.appendChild(make("span", "pill " + (h.invalidated_at ? "warn" : "ok"), stText));
+        card.appendChild(head);
+        card.appendChild(make("div", "item-body", h.content));
+        body.appendChild(card);
+      }
+    } catch {
+      clear(body);
+      body.appendChild(make("div", "empty", "Error cargando historial."));
+    }
+  }
+
+  async function loadMemories() {
+    const box = el("memList");
+    clear(box);
+    const q = el("searchInput").value.trim();
+    try {
+      let items = [];
+      if (q) {
+        const p = new URLSearchParams({ q, limit: "20" });
+        if (state.projectId) p.set("project_id", state.projectId);
+        const res = await api("/v1/memories/search?" + p.toString());
+        items = (res.hits || []).map((h) => ({ m: h.memory, score: h.score, vit: h.vitality }));
+      } else {
+        const p = new URLSearchParams({ limit: "20" });
+        if (state.projectId) p.set("project_id", state.projectId);
+        const res = await api("/v1/memories?" + p.toString());
+        items = (res.memories || []).map((m) => ({ m, score: null, vit: null }));
+      }
+      if (!items.length) {
+        box.appendChild(make("div", "empty", "Sin memorias para este filtro."));
+        return;
+      }
+      for (const { m, score, vit } of items) {
+        const card = make("div", "item");
+        card.style.cursor = "pointer";
+        const head = make("div", "item-head");
+        const meta = "#" + m.id + " · " + m.type + "/" + m.scope + " · " + m.source +
+          (score !== null ? " · score=" + Number(score).toFixed(3) : "") +
+          (vit !== null ? " · vit=" + Number(vit).toFixed(2) : "");
+        head.appendChild(make("span", "", meta));
+        if ((m.tags || []).includes("injection_suspect")) {
+          head.appendChild(make("span", "pill danger", "injection_suspect"));
+        }
+        card.appendChild(head);
+        card.appendChild(make("div", "item-body", m.content));
+        card.addEventListener("click", () => openHistory(m.id));
+        box.appendChild(card);
+      }
+    } catch {
+      box.appendChild(make("div", "empty", "No se pudieron cargar memorias."));
+    }
+  }
+
+  async function loadEpisodes() {
+    const box = el("epList");
+    clear(box);
+    if (!state.projectId) {
+      box.appendChild(make("div", "empty", "Seleccioná un proyecto para ver sus episodios de fricción."));
+      return;
+    }
+    try {
+      const res = await api("/v1/episodes?project_id=" + encodeURIComponent(state.projectId) + "&limit=15");
+      const eps = res.episodes || [];
+      if (!eps.length) {
+        box.appendChild(make("div", "empty", "Sin episodios registrados."));
+        return;
+      }
+      for (const ep of eps) {
+        const card = make("div", "item");
+        const head = make("div", "item-head");
+        head.appendChild(make("span", "", "#" + ep.id + " · " + ep.severity + " · " + ep.signal_count + " señales"));
+        head.appendChild(make("span", "pill " + (ep.resolved ? "ok" : "warn"), ep.resolved ? "resuelto" : "abierto"));
+        card.appendChild(head);
+        card.appendChild(make("div", "item-body", ep.summary));
+        box.appendChild(card);
+      }
+    } catch {
+      box.appendChild(make("div", "empty", "No se pudieron cargar episodios."));
+    }
+  }
+
+  async function refreshAll() {
+    await loadHealth();
+    await loadProjects();
+    await Promise.all([loadStats(), loadDaily(), loadSprint(), loadMemories(), loadEpisodes()]);
+  }
+
+  el("projectSelect").addEventListener("change", (ev) => {
+    state.projectId = ev.target.value;
+    const found = state.projects.find((p) => String(p.id) === state.projectId);
+    state.rootPath = found ? found.root_path : "";
+    loadStats(); loadDaily(); loadSprint(); loadMemories(); loadEpisodes();
+  });
+  el("daysSelect").addEventListener("change", (ev) => {
+    state.days = Number(ev.target.value || 14);
+    loadDaily();
+  });
+  el("refreshBtn").addEventListener("click", refreshAll);
+  el("searchForm").addEventListener("submit", (ev) => { ev.preventDefault(); loadMemories(); });
+  el("closeModal").addEventListener("click", () => el("historyModal").classList.remove("open"));
+  el("historyModal").addEventListener("click", (ev) => {
+    if (ev.target === el("historyModal")) el("historyModal").classList.remove("open");
+  });
+
+  refreshAll();
+})();
+</script>
+</body>
+</html>

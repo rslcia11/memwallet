@@ -248,3 +248,23 @@ func RenderMemoryHistory(res MemoryHistoryResponse) string {
 	}
 	return b.String()
 }
+
+// RenderDailyStats formatea la serie diaria estilo ccusage para `memwallet stats --daily`.
+func RenderDailyStats(res DailyStatsResponse) string {
+	if len(res.Days) == 0 {
+		return "sin actividad en el rango solicitado\n"
+	}
+	var b strings.Builder
+	fmt.Fprintln(&b, "FECHA       REQS   INPUT        OUTPUT      CACHED       RATIO    CACHE%   COSTO USD")
+	var totalReqs int64
+	var totalCost float64
+	for _, d := range res.Days {
+		totalReqs += d.Requests
+		totalCost += d.CostUSD
+		fmt.Fprintf(&b, "%-10s  %5d  %11d  %10d  %11d  %6.1f:1  %5.1f%%  $%.4f\n",
+			d.Date, d.Requests, d.InputTokens, d.OutputTokens, d.CachedTokens,
+			d.IORatio, d.CacheHitRate*100, d.CostUSD)
+	}
+	fmt.Fprintf(&b, "\ntotal (%d días): %d requests, $%.4f\n", res.TotalDays, totalReqs, totalCost)
+	return b.String()
+}
