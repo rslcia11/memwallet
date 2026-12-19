@@ -1,12 +1,12 @@
 #!/usr/bin/env sh
 # Instalador multi-SO de memwallet con verificación SHA-256 obligatoria.
 # Uso remoto:
-#   MEMWALLET_REPO=owner/memwallet curl -sSL https://raw.githubusercontent.com/$MEMWALLET_REPO/main/scripts/install.sh | sh
+#   MEMWALLET_REPO=rslcia11/memwallet curl -sSL https://raw.githubusercontent.com/$MEMWALLET_REPO/main/scripts/install.sh | sh
 # Uso local (offline/testing):
 #   sh scripts/install.sh --local-archive ./dist/memwallet.tar.gz --checksums ./dist/checksums.txt --install-dir ./tmp/bin
 set -eu
 
-REPO="${MEMWALLET_REPO:-owner/memwallet}"
+REPO="${MEMWALLET_REPO:-rslcia11/memwallet}"
 VERSION="${MEMWALLET_VERSION:-latest}"
 INSTALL_DIR="${MEMWALLET_INSTALL_DIR:-$HOME/.local/bin}"
 LOCAL_ARCHIVE=""

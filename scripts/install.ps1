@@ -1,11 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
   Instalador Windows de memwallet con verificación SHA-256 obligatoria.
 .EXAMPLE
   powershell -File scripts\install.ps1 -LocalArchive .\memwallet.zip -Checksums .\checksums.txt -InstallDir .\tmp\bin
 #>
 param(
-    [string]$Repo = $(if ($env:MEMWALLET_REPO) { $env:MEMWALLET_REPO } else { "owner/memwallet" }),
+    [string]$Repo = $(if ($env:MEMWALLET_REPO) { $env:MEMWALLET_REPO } else { "rslcia11/memwallet" }),
     [string]$Version = $(if ($env:MEMWALLET_VERSION) { $env:MEMWALLET_VERSION } else { "latest" }),
     [string]$InstallDir = $(if ($env:MEMWALLET_INSTALL_DIR) { $env:MEMWALLET_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "memwallet\bin" }),
     [string]$LocalArchive = "",
